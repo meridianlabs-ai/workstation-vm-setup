@@ -66,6 +66,31 @@ PLAYWRIGHT_MCP_VERSION="0.0.83"
 ORCA_VERSION="${ORCA_VERSION:-}"
 ORCA_PORT=6768
 
+# The sentinel proxy: Envoy in front of the model providers, with an
+# inspect_sentinel sidecar running the secrets guard, which stops a request
+# that carries a credential before it reaches the model. It is the Compose
+# project in inspect_sentinel's examples, at an exact commit (a branch could
+# move, and a later run would quietly start something else), the one the EC2
+# workstations' shared proxy runs. To move to another commit:
+#   SENTINEL_PROXY_COMMIT=<full sha> ./setup.sh
+SENTINEL_PROXY_REPO="https://github.com/meridianlabs-ai/inspect_sentinel.git"
+SENTINEL_PROXY_COMMIT="${SENTINEL_PROXY_COMMIT:-fca2f14ef9f03cef67ae144627778ede36541c8c}"
+SENTINEL_PROXY_PATH="examples/secrets_guard_envoy"
+SENTINEL_PROXY_DIR=/opt/sentinel-proxy
+# Where the project's Envoy listens: this machine only.
+SENTINEL_PROXY_URL="http://127.0.0.1:8080"
+
+# 1 = run the sentinel proxy here and send model API traffic through it. Set
+# by ask_questions.
+WITH_SENTINEL_PROXY=0
+
+# Environment for every login (ENVIRONMENT_FILE) and for your systemd user
+# services, such as Orca's agents (ENVIRONMENT_D). SYSTEM_ENV_CHANGED becomes 1
+# when a run changes either: only new sessions, and after a reboot Orca, see it.
+ENVIRONMENT_FILE=/etc/environment
+ENVIRONMENT_D=/etc/environment.d
+SYSTEM_ENV_CHANGED=0
+
 # The optional tools, the two an EC2 workstation gets only when its "tools"
 # setting lists them: 1 = install. Set by ask_questions.
 WITH_PNPM=0
@@ -74,6 +99,19 @@ WITH_PLAYWRIGHT=0
 # The folder under ~/ that holds your repos, which Codex may write in. Set by
 # ask_questions.
 REPOS_FOLDER=""
+
+# The GitHub repos (owner/name) to clone into that folder, and one of your own
+# whose setup.sh is run at the end, for whatever is personal to you (dotfiles,
+# prompt, aliases). Set by ask_questions; either may be empty.
+REPOS=()
+PERSONAL_SETUP_REPO=""
+
+# Your answers, kept so that a later run doesn't ask again: one key=value per
+# line. Delete the file (or a line) to be asked again.
+ANSWERS_FILE="$HOME/.config/workstation-vm-setup/answers"
+
+# 1 once ask_questions has had to ask something.
+ASKED=0
 
 # Swap the VM should have in all, as on the EC2 build, and the free disk space
 # that adding to it must leave.
@@ -230,6 +268,107 @@ ask_secret() {
   printf -v "$__var" '%s' "$reply"
 }
 
+# answer_get <key>: echo the answer an earlier run kept; false if there is none.
+answer_get() {
+  local line
+  [ -f "$ANSWERS_FILE" ] || return 1
+  line="$(grep -m1 "^$1=" "$ANSWERS_FILE")" || return 1
+  printf '%s' "${line#*=}"
+}
+
+# answer_set <key> <value>: keep an answer for later runs, replacing any earlier one.
+answer_set() {
+  local key="$1" value="$2" tmp
+  mkdir -p "$(dirname "$ANSWERS_FILE")"
+  tmp="$(mktemp)"
+  if [ -f "$ANSWERS_FILE" ]; then
+    grep -v "^$key=" "$ANSWERS_FILE" >"$tmp" || true
+  fi
+  printf '%s=%s\n' "$key" "$value" >>"$tmp"
+  mv "$tmp" "$ANSWERS_FILE"
+}
+
+# want <key> <prompt>: true if the answer to this yes/no question is yes. Asked
+# only when no earlier run kept an answer; a No is kept too, and not asked again.
+want() {
+  local key="$1" prompt="$2" value
+  if value="$(answer_get "$key")"; then
+    [ "$value" = yes ]
+    return
+  fi
+  ASKED=1
+  if confirm "$prompt"; then
+    answer_set "$key" yes
+  else
+    answer_set "$key" no
+    return 1
+  fi
+}
+
+# set_system_env <NAME> <value> <conf>: set NAME=value for every login and for
+# your systemd user services, in a file of its own (<conf>) for the latter.
+set_system_env() {
+  local name="$1" value="$2" conf="$3" line tmp
+  line="$name=$value"
+  if ! grep -qxF "$line" "$ENVIRONMENT_FILE" 2>/dev/null; then
+    tmp="$(mktemp)"
+    grep -v "^$name=" "$ENVIRONMENT_FILE" >"$tmp" 2>/dev/null || true
+    echo "$line" >>"$tmp"
+    sudo install -m 0644 "$tmp" "$ENVIRONMENT_FILE"
+    rm -f "$tmp"
+    SYSTEM_ENV_CHANGED=1
+  fi
+  sudo install -d -m 0755 "$ENVIRONMENT_D"
+  if [ "$(cat "$ENVIRONMENT_D/$conf" 2>/dev/null)" != "$line" ]; then
+    echo "$line" | sudo tee "$ENVIRONMENT_D/$conf" >/dev/null
+    SYSTEM_ENV_CHANGED=1
+  fi
+}
+
+# unset_system_env <NAME> <conf>: undo set_system_env. <conf> is the sign that
+# the setting is this script's: without it, a NAME you set yourself is left.
+unset_system_env() {
+  local name="$1" conf="$2" tmp
+  [ -e "$ENVIRONMENT_D/$conf" ] || return 0
+  if grep -q "^$name=" "$ENVIRONMENT_FILE" 2>/dev/null; then
+    tmp="$(mktemp)"
+    grep -v "^$name=" "$ENVIRONMENT_FILE" >"$tmp" || true
+    sudo install -m 0644 "$tmp" "$ENVIRONMENT_FILE"
+    rm -f "$tmp"
+  fi
+  sudo rm -f "$ENVIRONMENT_D/$conf"
+  SYSTEM_ENV_CHANGED=1
+}
+
+# repo_slug <text>: echo the owner/name of a GitHub repo given as owner/name, an
+# https://github.com/ URL or the git@github.com: form; false for anything else.
+repo_slug() {
+  local repo="$1"
+  repo="${repo#https://github.com/}"
+  repo="${repo#git@github.com:}"
+  repo="${repo%/}"
+  repo="${repo%.git}"
+  printf '%s' "$repo" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$' || return 1
+  printf '%s' "$repo"
+}
+
+# clone_repo <owner/name> <dest>: clone a GitHub repo over HTTPS (with your
+# token, through git's credential helper), unless a checkout is already there.
+# Never stops to ask for a username: without access, it fails.
+clone_repo() {
+  local slug="$1" dest="$2"
+  if [ -d "$dest/.git" ]; then
+    log "$slug already cloned at $dest; skipping."
+    return 0
+  fi
+  if [ -e "$dest" ]; then
+    log "WARNING: $dest exists but isn't a git checkout; not cloning $slug."
+    return 0
+  fi
+  log "cloning $slug into $dest..."
+  GIT_TERMINAL_PROMPT=0 git clone -q "https://github.com/$slug.git" "$dest"
+}
+
 # login_shell: echo your login shell's path, from the password database.
 login_shell() {
   getent passwd "$(id -un)" | cut -d: -f7
@@ -320,39 +459,75 @@ preflight() {
 
 # ask_questions: everything this script asks, in one place at the start, so the
 # rest runs unattended. Only what is optional or personal is asked; the baseline
-# installs without asking. Something already installed isn't asked about again.
+# installs without asking. Nothing is asked twice: answers are kept
+# ($ANSWERS_FILE), and what is already installed or set needs no answer.
 ask_questions() {
   banner "A Few Questions"
-  local asked=0
+  local reply item slug list
 
-  if have pnpm; then
+  if have pnpm || want pnpm "Install pnpm (through Node's Corepack)?"; then
     WITH_PNPM=1
-  else
-    asked=1
-    if confirm "Install pnpm (through Node's Corepack)?"; then WITH_PNPM=1; fi
   fi
 
-  if pkg_installed google-chrome-stable; then
+  if pkg_installed google-chrome-stable \
+    || want playwright "Install Google Chrome and the Playwright MCP for Claude?"; then
     WITH_PLAYWRIGHT=1
-  else
-    asked=1
-    if confirm "Install Google Chrome and the Playwright MCP for Claude?"; then WITH_PLAYWRIGHT=1; fi
   fi
 
-  # Only Codex's config needs the folder so far, and an existing config is
-  # left alone, so then there is nothing to ask.
-  if [ ! -e "$HOME/.codex/config.toml" ]; then
-    asked=1
+  if [ "$(basename "$(login_shell)")" != zsh ] \
+    && want zsh "Use Zsh with oh-my-zsh as your login shell? (Zsh is the Mac's default)"; then
+    WITH_ZSH=1
+  fi
+
+  if want sentinel-proxy "Run a sentinel proxy here, and send Claude and OpenAI API traffic through it? (it stops requests that carry credentials)"; then
+    WITH_SENTINEL_PROXY=1
+  fi
+
+  if ! REPOS_FOLDER="$(answer_get repos-folder)" || ! valid_folder "$REPOS_FOLDER"; then
+    ASKED=1
     while :; do
       ask_default "Folder under ~/ for your repos" REPOS_FOLDER Work
       valid_folder "$REPOS_FOLDER" && break
       log "a single folder name, please (letters, digits, dot, dash, underscore)."
     done
+    answer_set repos-folder "$REPOS_FOLDER"
   fi
 
-  if [ "$(basename "$(login_shell)")" != zsh ]; then
-    asked=1
-    if confirm "Use Zsh with oh-my-zsh as your login shell? (Zsh is the Mac's default)"; then WITH_ZSH=1; fi
+  # Repos to clone. Asked once: after that, clone what you need yourself.
+  if ! list="$(answer_get repos)"; then
+    ASKED=1
+    while :; do
+      ask_default "GitHub repos to clone into ~/$REPOS_FOLDER (owner/name, spaces between; ENTER for none)" reply ""
+      list=""
+      # read -a, not word splitting, so a * in the answer is never expanded.
+      local items=()
+      read -ra items <<<"$reply"
+      for item in "${items[@]}"; do
+        if slug="$(repo_slug "$item")"; then
+          list="${list:+$list }$slug"
+        else
+          log "not a GitHub repo: $item (give owner/name)."
+          continue 2
+        fi
+      done
+      break
+    done
+    answer_set repos "$list"
+  fi
+  read -ra REPOS <<<"$list"
+
+  # A repo of your own to set up what is personal: cloned too, and its setup.sh
+  # run at the end of every run.
+  if ! PERSONAL_SETUP_REPO="$(answer_get personal-setup-repo)"; then
+    ASKED=1
+    while :; do
+      ask_default "A repo of yours whose setup.sh to run at the end (owner/name; ENTER for none)" reply ""
+      PERSONAL_SETUP_REPO=""
+      [ -z "$reply" ] && break
+      if PERSONAL_SETUP_REPO="$(repo_slug "$reply")"; then break; fi
+      log "not a GitHub repo: $reply (give owner/name)."
+    done
+    answer_set personal-setup-repo "$PERSONAL_SETUP_REPO"
   fi
 
   # Your git identity, asked for only while git has none.
@@ -362,18 +537,18 @@ ask_questions() {
     cur_email="$(git config --global user.email || true)"
   fi
   if [ -z "$cur_name" ]; then
-    asked=1
+    ASKED=1
     ask_default "Your name, for git commits" GIT_NAME ""
   fi
   if [ -z "$cur_email" ]; then
-    asked=1
+    ASKED=1
     ask_default "Your email, for git commits" GIT_EMAIL ""
   fi
 
   # GitHub access is a fine-grained token, not an SSH key or a gh login: it
   # reaches only the repos you pick, so that is all an agent here can reach.
   if [ ! -s "$GITHUB_TOKEN_FILE" ]; then
-    asked=1
+    ASKED=1
     local token login status
     printf '\nGitHub access here is a fine-grained personal access token. Make one at\n' >&2
     printf '  %shttps://github.com/settings/personal-access-tokens/new%s\n' "$ACCENT" "$RESET" >&2
@@ -403,7 +578,7 @@ ask_questions() {
     done
   fi
 
-  if [ "$asked" = 1 ]; then
+  if [ "$ASKED" = 1 ]; then
     log "that's everything: the rest runs without asking."
   else
     log "nothing to ask: it's all been answered by an earlier run."
@@ -925,6 +1100,108 @@ install_playwright() {
   fi
 }
 
+# sentinel_compose <args>...: docker compose for the sentinel proxy's project.
+# As root: you aren't in the docker group until your next login.
+sentinel_compose() {
+  sudo docker compose -p sentinel-proxy \
+    -f "$SENTINEL_PROXY_DIR/src/$SENTINEL_PROXY_PATH/compose.yaml" \
+    -f "$SENTINEL_PROXY_DIR/compose.override.yaml" "$@"
+}
+
+# sentinel_proxy_healthy: true once Envoy answers through to the sidecar (its
+# /sentinel/ route): the sidecar's info, a 200. A port that only accepts
+# connections isn't enough. Tries for half a minute.
+sentinel_proxy_healthy() {
+  local _
+  for _ in $(seq 1 15); do
+    if curl -fsS -o /dev/null --max-time 5 "$SENTINEL_PROXY_URL/sentinel/info" 2>/dev/null; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+# configure_sentinel_proxy: if you asked for it (ask_questions), run the
+# sentinel proxy on this VM and send model API traffic through it; if you
+# didn't, undo an earlier run's.
+# - The project is built and run from $SENTINEL_PROXY_DIR, root's, at exactly
+#   SENTINEL_PROXY_COMMIT. Its Envoy listens on this machine only (the
+#   project's own 127.0.0.1:8080). Our override adds only that the containers
+#   come back after a reboot, and a cap on their logs, which may hold prompts.
+# - ANTHROPIC_BASE_URL and OPENAI_BASE_URL point at it, for every login and for
+#   your user services: Claude Code, Inspect evals and anything else on the
+#   official SDKs then goes through it. Your own login or key passes through
+#   unchanged. They are set only once the proxy answers: calls through a proxy
+#   that is down fail, they don't skip it.
+# Must run after install_packages (Docker, git, curl).
+configure_sentinel_proxy() {
+  if [ "$WITH_SENTINEL_PROXY" != 1 ]; then
+    remove_sentinel_proxy
+    return 0
+  fi
+  banner "Configure Sentinel Proxy"
+  local src="$SENTINEL_PROXY_DIR/src"
+
+  if [ "$(sudo git -C "$src" rev-parse HEAD 2>/dev/null)" = "$SENTINEL_PROXY_COMMIT" ]; then
+    log "inspect_sentinel already at ${SENTINEL_PROXY_COMMIT:0:12}."
+  else
+    log "fetching inspect_sentinel at ${SENTINEL_PROXY_COMMIT:0:12}..."
+    sudo install -d "$src"
+    sudo git -C "$src" init -q
+    sudo git -C "$src" remote remove origin 2>/dev/null || true
+    sudo git -C "$src" remote add origin "$SENTINEL_PROXY_REPO"
+    sudo git -C "$src" fetch -q --depth 1 origin "$SENTINEL_PROXY_COMMIT"
+    sudo git -C "$src" -c advice.detachedHead=false checkout -q FETCH_HEAD
+    [ "$(sudo git -C "$src" rev-parse HEAD)" = "$SENTINEL_PROXY_COMMIT" ] \
+      || die "inspect_sentinel isn't at $SENTINEL_PROXY_COMMIT after fetching it."
+  fi
+
+  sudo tee "$SENTINEL_PROXY_DIR/compose.override.yaml" >/dev/null <<'YAML'
+# Written by workstation-vm-setup: its changes to the project's compose.yaml,
+# which is used as it is. Compose merges this file over it.
+x-service: &service
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "5"
+services:
+  envoy: *service
+  sidecar: *service
+YAML
+
+  log "building and starting the proxy (the first time takes a few minutes)..."
+  sentinel_compose up -d --build --wait
+
+  if ! sentinel_proxy_healthy; then
+    log "WARNING: the sentinel proxy isn't answering at $SENTINEL_PROXY_URL; nothing is sent"
+    log "         through it that wasn't already. See: sudo docker compose -p sentinel-proxy logs"
+    return 0
+  fi
+  log "the sentinel proxy answers at $SENTINEL_PROXY_URL."
+  set_system_env ANTHROPIC_BASE_URL "$SENTINEL_PROXY_URL" 60-sentinel-proxy.conf
+  set_system_env OPENAI_BASE_URL "$SENTINEL_PROXY_URL/v1" 61-sentinel-proxy-openai.conf
+  log "ANTHROPIC_BASE_URL and OPENAI_BASE_URL point at it."
+}
+
+# remove_sentinel_proxy: stop sending traffic through the proxy, then stop and
+# remove it. Does nothing, quietly, where there is no proxy of ours.
+remove_sentinel_proxy() {
+  [ -e "$ENVIRONMENT_D/60-sentinel-proxy.conf" ] \
+    || [ -e "$ENVIRONMENT_D/61-sentinel-proxy-openai.conf" ] \
+    || [ -d "$SENTINEL_PROXY_DIR" ] || return 0
+  banner "Remove Sentinel Proxy"
+  unset_system_env ANTHROPIC_BASE_URL 60-sentinel-proxy.conf
+  unset_system_env OPENAI_BASE_URL 61-sentinel-proxy-openai.conf
+  if [ -f "$SENTINEL_PROXY_DIR/compose.override.yaml" ]; then
+    sentinel_compose down || log "WARNING: couldn't stop the proxy's containers."
+  fi
+  sudo rm -rf "${SENTINEL_PROXY_DIR:?}"
+  log "the sentinel proxy is removed; model API traffic goes straight to the providers."
+}
+
 # install_orca: Orca (its headless server and CLI) from the .deb on its GitHub
 # releases, and the name its skills and scripts call it by: the Linux CLI is
 # orca-ide, they call orca.
@@ -1029,6 +1306,52 @@ SH
   fi
 }
 
+# clone_repos: the repos you named (ask_questions), into your repos folder. One
+# that can't be cloned (your token doesn't cover it, a typo) is reported, not
+# fatal. Must run after configure_github.
+clone_repos() {
+  banner "Clone Repos"
+  local dir="$HOME/$REPOS_FOLDER" slug
+  mkdir -p "$dir"
+  if [ "${#REPOS[@]}" -eq 0 ]; then
+    log "no repos to clone."
+    return 0
+  fi
+  for slug in "${REPOS[@]}"; do
+    clone_repo "$slug" "$dir/${slug#*/}" \
+      || log "WARNING: couldn't clone $slug: does your GitHub token cover it?"
+  done
+}
+
+# run_personal_setup: clone (or update) the repo of your own you named, and run
+# its setup.sh: the place for what is personal to you, as postSetup is for an
+# EC2 workstation. Run on every run, so write it to be re-run. Last of all: it
+# may replace what the steps before it wrote (a ~/.zshrc of your own, say). A
+# failure is reported, not fatal: the workstation is set up either way.
+run_personal_setup() {
+  [ -n "$PERSONAL_SETUP_REPO" ] || return 0
+  banner "Run Your Personal Setup"
+  local dest="$HOME/$REPOS_FOLDER/${PERSONAL_SETUP_REPO#*/}" status=0
+  if [ -d "$dest/.git" ]; then
+    GIT_TERMINAL_PROMPT=0 git -C "$dest" pull -q --ff-only \
+      || log "WARNING: couldn't update $dest; running it as it is."
+  elif ! clone_repo "$PERSONAL_SETUP_REPO" "$dest"; then
+    log "WARNING: couldn't clone $PERSONAL_SETUP_REPO: does your GitHub token cover it?"
+    return 0
+  fi
+  if [ ! -f "$dest/setup.sh" ]; then
+    log "WARNING: no setup.sh in $dest; nothing to run."
+    return 0
+  fi
+  log "running $dest/setup.sh..."
+  bash "$dest/setup.sh" || status=$?
+  if [ "$status" -eq 0 ]; then
+    log "your personal setup finished."
+  else
+    log "WARNING: $dest/setup.sh failed (exit status $status)."
+  fi
+}
+
 # configure_groups: let you run Docker without sudo, and use /dev/kvm where the
 # VM has it. Group changes apply from your next login.
 configure_groups() {
@@ -1058,6 +1381,10 @@ final_notice() {
     "- Log in to Claude: run 'claude', then /login."
     "- Log in to Codex: run 'codex login'."
   )
+  if [ "$SYSTEM_ENV_CHANGED" = 1 ]; then
+    lines+=("- Reboot the VM: the sentinel proxy change reaches Orca's"
+      "  agents only after a reboot.")
+  fi
   if [ ! -s "$GITHUB_TOKEN_FILE" ]; then
     lines+=("- GitHub: no token yet. Run this again to add one.")
   fi
@@ -1094,9 +1421,12 @@ main() {
   configure_codex
   install_codex
   install_playwright
+  configure_sentinel_proxy
   install_orca
   configure_orca_server
   configure_groups
+  clone_repos
+  run_personal_setup
   final_notice
 }
 
