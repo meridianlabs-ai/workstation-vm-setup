@@ -1,0 +1,728 @@
+#!/usr/bin/env bash
+#
+# setup.sh — Set up an Ubuntu virtual machine for Meridian development.
+#
+# The local counterpart of the build that sets up Meridian's EC2 workstations:
+# the same tools and guardrails, on a VM you make with MokaRig on your Mac. That
+# build runs unattended as root at first boot; this one is run by you, in a
+# terminal on the VM, and uses sudo where it needs to.
+#
+# Asks only what is personal or optional, all of it at the start, then runs
+# without asking. Idempotent, so it's safe to re-run.
+#
+# Usage:
+#   ./setup.sh          run the setup steps
+#
+set -euo pipefail
+
+# uv, claude and codex install into ~/.local/bin, which a fresh login doesn't
+# have on PATH until the folder exists. Later steps (and a re-run's "already
+# installed" checks) need to find them.
+export PATH="$HOME/.local/bin:$PATH"
+
+# Packages installed with apt: the EC2 build's list, one per line for easy
+# diffs. Keep the two in step. bubblewrap is there for Codex's sandbox, earlyoom
+# for the memory limits.
+PACKAGES=(
+  bubblewrap
+  build-essential
+  ca-certificates
+  curl
+  docker-buildx
+  docker-compose-v2
+  docker.io
+  earlyoom
+  git
+  git-lfs
+  htop
+  jq
+  less
+  python3
+  python3-venv
+  python3-yaml
+  tmux
+  unzip
+  zip
+)
+
+# Node.js major version, installed system-wide from NodeSource as on the EC2
+# build (Ubuntu's own can lag current tooling). System-wide, not a per-shell
+# version manager, so services that never read a shell's init find it too.
+NODE_MAJOR=24
+
+# The oldest Ubuntu this is meant for: the release the EC2 build runs.
+MIN_UBUNTU="24.04"
+
+# The Playwright MCP release registered with Claude, pinned as on the EC2
+# workstations.
+PLAYWRIGHT_MCP_VERSION="0.0.83"
+
+# The optional tools, the two an EC2 workstation gets only when its "tools"
+# setting lists them: 1 = install. Set by ask_questions.
+WITH_PNPM=0
+WITH_PLAYWRIGHT=0
+
+# The folder under ~/ that holds your repos, which Codex may write in. Set by
+# ask_questions.
+REPOS_FOLDER=""
+
+# Swap the VM should have in all, as on the EC2 build, and the free disk space
+# that adding to it must leave.
+SWAP_GB=16
+SWAP_DISK_MARGIN_GB=10
+
+# --- helpers ----------------------------------------------------------------
+
+# ACCENT/RESET: ANSI codes used to color banners and prompts (yellow, to signal
+# "action needed"). Only populated when stderr is a terminal, so piped/logged
+# output stays free of escape codes.
+if [ -t 2 ]; then
+  ACCENT=$'\033[33m'
+  RESET=$'\033[0m'
+else
+  ACCENT=""
+  RESET=""
+fi
+
+# log <message>: progress line on stderr, prefixed with [setup].
+log() {
+  printf '[setup] %s\n' "$*" >&2
+}
+
+# die <message>: report an error and stop.
+die() {
+  printf '[setup] error: %s\n' "$*" >&2
+  exit 1
+}
+
+# banner <title>: blank line + full-width rule + title, on stderr, in the accent
+# color. Sets off each step so it's easy to spot in the scroll.
+banner() {
+  local width line
+  width=$(tput cols 2>/dev/null) || width=40
+  [ -n "$width" ] || width=40
+  line=$(printf '─%.0s' $(seq 1 "$width"))
+  printf '\n' >&2
+  printf '%s%s%s\n' "$ACCENT" "$line" "$RESET" >&2
+  printf '%s%s%s\n' "$ACCENT" "$1" "$RESET" >&2
+}
+
+# boxed_notice <line>...: print the given lines inside a bold box on stderr,
+# sized to the longest line. Used for the final reminder so it can't be missed.
+boxed_notice() {
+  local bold="" line width=0 rule pad
+  if [ -t 2 ]; then bold=$'\033[1m'; fi
+  for line in "$@"; do
+    [ "${#line}" -gt "$width" ] && width=${#line}
+  done
+  rule=$(printf '═%.0s' $(seq 1 $((width + 2))))
+  printf '\n' >&2
+  printf '%s%s╔%s╗%s\n' "$bold" "$ACCENT" "$rule" "$RESET" >&2
+  for line in "$@"; do
+    pad=$((width - ${#line}))
+    printf '%s%s║ %s%*s ║%s\n' "$bold" "$ACCENT" "$line" "$pad" "" "$RESET" >&2
+  done
+  printf '%s%s╚%s╝%s\n' "$bold" "$ACCENT" "$rule" "$RESET" >&2
+  printf '\n' >&2
+}
+
+# have <command>: true if <command> is on PATH.
+have() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+# pkg_installed <pkg>: true if the dpkg package is currently installed.
+pkg_installed() {
+  dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'ok installed'
+}
+
+# apt_get <args>...: apt-get as root, never stopping to ask a debconf question.
+# The variable is passed through env because sudo drops the caller's environment.
+apt_get() {
+  sudo env DEBIAN_FRONTEND=noninteractive apt-get -q "$@"
+}
+
+# confirm <prompt>: ask a yes/no question, defaulting to Yes so ENTER proceeds.
+# Only for what is optional (a tool not everyone wants); the baseline installs
+# without asking. Reads the terminal (/dev/tty), not stdin, so it also works when this script
+# is piped into bash. With no terminal at all, the answer is Yes.
+confirm() {
+  local prompt="$1" reply=""
+  printf '%s%s [Y/n] %s' "$ACCENT" "$prompt" "$RESET" >&2
+  if ! { read -r reply </dev/tty; } 2>/dev/null; then
+    reply=""
+    printf '\n' >&2   # no terminal, so no ENTER ended the prompt's line
+  fi
+  case "$reply" in
+    [Nn] | [Nn][Oo]) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# ask_default <prompt> <varname> <default>: read a line from the terminal into
+# the named variable; ENTER (or no terminal at all) takes <default>.
+ask_default() {
+  local prompt="$1" __var="$2" default="$3" reply=""
+  printf '%s%s [%s]: %s' "$ACCENT" "$prompt" "$default" "$RESET" >&2
+  if ! { read -r reply </dev/tty; } 2>/dev/null; then
+    reply=""
+    printf '\n' >&2
+  fi
+  [ -n "$reply" ] || reply="$default"
+  printf -v "$__var" '%s' "$reply"
+}
+
+# valid_folder <name>: true for a single plain folder name (letters, digits,
+# dot, dash, underscore; not hidden), the rule the EC2 build's layout uses.
+valid_folder() {
+  printf '%s' "$1" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9._-]*$'
+}
+
+# --- steps ------------------------------------------------------------------
+
+# preflight: stop early on anything this script isn't written for, and get
+# sudo's password prompt out of the way before the long steps.
+preflight() {
+  [ "$(uname -s)" = Linux ] || die "this sets up a Linux VM; run it inside the VM, not on your Mac."
+  [ "$(id -u)" -ne 0 ] || die "run this as your own user, not root (it uses sudo where it needs to)."
+  have sudo || die "sudo is not installed."
+
+  local id="" version=""
+  if [ -r /etc/os-release ]; then
+    # In a subshell, so os-release's variables don't leak into this script.
+    # shellcheck disable=SC1091
+    id="$(. /etc/os-release && printf '%s' "${ID:-}")"
+    # shellcheck disable=SC1091
+    version="$(. /etc/os-release && printf '%s' "${VERSION_ID:-}")"
+  fi
+  [ "$id" = ubuntu ] || die "this is written for Ubuntu (found '${id:-unknown}')."
+  if [ "$(printf '%s\n' "$MIN_UBUNTU" "$version" | sort -V | head -n1)" != "$MIN_UBUNTU" ]; then
+    die "Ubuntu $version is older than $MIN_UBUNTU, the oldest release this supports."
+  fi
+
+  log "Ubuntu $version on $(dpkg --print-architecture), as $(id -un)."
+  log "some steps need root: sudo may ask for your password."
+  sudo -v
+  # sudo forgets the password after a few minutes, less than the installs take.
+  # Refresh it in the background until this script exits, so nothing stops
+  # halfway to ask again.
+  ( while sudo -n -v 2>/dev/null; do sleep 60; done ) &
+  SUDO_KEEPALIVE_PID=$!
+  trap 'kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true' EXIT
+}
+
+# ask_questions: everything this script asks, in one place at the start, so the
+# rest runs unattended. Only what is optional or personal is asked; the baseline
+# installs without asking. Something already installed isn't asked about again.
+ask_questions() {
+  banner "A Few Questions"
+  local asked=0
+
+  if have pnpm; then
+    WITH_PNPM=1
+  else
+    asked=1
+    if confirm "Install pnpm (through Node's Corepack)?"; then WITH_PNPM=1; fi
+  fi
+
+  if pkg_installed google-chrome-stable; then
+    WITH_PLAYWRIGHT=1
+  else
+    asked=1
+    if confirm "Install Google Chrome and the Playwright MCP for Claude?"; then WITH_PLAYWRIGHT=1; fi
+  fi
+
+  # Only Codex's config needs the folder so far, and an existing config is
+  # left alone, so then there is nothing to ask.
+  if [ ! -e "$HOME/.codex/config.toml" ]; then
+    asked=1
+    while :; do
+      ask_default "Folder under ~/ for your repos" REPOS_FOLDER Work
+      valid_folder "$REPOS_FOLDER" && break
+      log "a single folder name, please (letters, digits, dot, dash, underscore)."
+    done
+  fi
+
+  if [ "$asked" = 1 ]; then
+    log "that's everything: the rest runs without asking."
+  else
+    log "nothing to ask: it's all been answered by an earlier run."
+  fi
+}
+
+# configure_sudo: passwordless sudo for you, as on the EC2 workstations. The
+# docker group is root-equivalent already, so a password protected nothing and
+# only stopped agents at a prompt nobody was there to answer. The rule is
+# checked with visudo before it is installed: a bad file in sudoers.d would
+# lock sudo itself.
+configure_sudo() {
+  banner "Configure sudo"
+  local file=/etc/sudoers.d/90-workstation-owner tmp visudo
+  if sudo test -f "$file"; then
+    log "passwordless sudo already set up; skipping."
+    return 0
+  fi
+  # Ubuntu 26.04's sudo is sudo-rs, whose checker may go by another name.
+  visudo="$(PATH="$PATH:/usr/sbin:/sbin" command -v visudo visudo-rs visudo.ws 2>/dev/null | head -n1)" || true
+  if [ -z "$visudo" ]; then
+    log "WARNING: no visudo to check the rule with; leaving sudo as it is."
+    return 0
+  fi
+  tmp="$(mktemp)"
+  printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$(id -un)" >"$tmp"
+  if sudo "$visudo" -c -f "$tmp" >/dev/null 2>&1; then
+    sudo install -m 0440 -o root -g root "$tmp" "$file"
+    log "passwordless sudo set up for $(id -un)."
+  else
+    log "WARNING: $visudo rejected the rule; leaving sudo as it is."
+  fi
+  rm -f "$tmp"
+}
+
+# configure_apt: make apt wait for the dpkg lock rather than fail. Ubuntu's
+# unattended-upgrades and the desktop's updater take the lock on their own
+# schedule, and an install that loses the race would stop this script.
+configure_apt() {
+  banner "Refresh Package Index"
+  echo 'DPkg::Lock::Timeout "600";' \
+    | sudo tee /etc/apt/apt.conf.d/90workstation-lock-timeout >/dev/null
+  log "refreshing the apt package index..."
+  apt_get update
+}
+
+# upgrade_packages: start from a fully patched system, as the EC2 build does;
+# Ubuntu's unattended-upgrades keeps it patched afterwards. Stays within the
+# current release.
+upgrade_packages() {
+  banner "Upgrade Packages"
+  log "upgrading packages (apt-get full-upgrade)..."
+  # Keep any config file already on the machine over a package's new one.
+  apt_get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
+}
+
+# install_packages: the apt packages in PACKAGES. apt leaves alone whatever is
+# already installed.
+install_packages() {
+  banner "Install Packages"
+  log "installing ${#PACKAGES[@]} packages..."
+  apt_get install -y --no-install-recommends "${PACKAGES[@]}"
+  log "packages installed."
+}
+
+# swap_shortfall_gb <swap now, in kB>: echo how many whole GB of swap to add to
+# reach SWAP_GB in all; 0 when there is enough already. A small shortfall (the
+# kernel reports a little under a file's size) doesn't count.
+swap_shortfall_gb() {
+  local have_kb="$1" target_kb=$((SWAP_GB * 1024 * 1024)) slack_kb=$((512 * 1024))
+  if [ "$have_kb" -ge $((target_kb - slack_kb)) ]; then
+    echo 0
+  else
+    echo $(((target_kb - have_kb + 1024 * 1024 - 1) / (1024 * 1024)))
+  fi
+}
+
+# configure_swap: bring swap up to SWAP_GB in all, so a memory spike is absorbed
+# rather than fatal. Ubuntu's installer usually makes a small swap file of its
+# own; /swapfile adds the difference. Skipped, with a warning, where a swap
+# file can't safely be made: a root filesystem other than ext4, or a disk
+# without the room.
+configure_swap() {
+  local have_kb add_gb fstype avail_kb
+  if [ ! -f /swapfile ]; then
+    have_kb="$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)"
+    add_gb="$(swap_shortfall_gb "$have_kb")"
+    if [ "$add_gb" -eq 0 ]; then
+      log "swap is already $((have_kb / 1024 / 1024)) GB; skipping."
+      return 0
+    fi
+    fstype="$(findmnt -no FSTYPE /)"
+    if [ "$fstype" != ext4 ]; then
+      log "WARNING: / is $fstype, not ext4; not adding a swap file."
+      return 0
+    fi
+    avail_kb="$(df --output=avail -k / | tail -n1 | tr -d ' ')"
+    if [ "$avail_kb" -lt $(((add_gb + SWAP_DISK_MARGIN_GB) * 1024 * 1024)) ]; then
+      log "WARNING: not enough free disk for $add_gb GB more swap; not adding a swap file."
+      return 0
+    fi
+    log "adding a $add_gb GB swap file (/swapfile), for $SWAP_GB GB in all..."
+    sudo fallocate -l "${add_gb}G" /swapfile
+    sudo chmod 600 /swapfile
+    sudo mkswap /swapfile >/dev/null
+  fi
+  grep -q '^/swapfile ' /etc/fstab \
+    || echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab >/dev/null
+  if swapon --show=NAME --noheadings | grep -qx /swapfile; then
+    log "/swapfile already in use."
+  else
+    sudo swapon /swapfile
+    log "/swapfile in use."
+  fi
+}
+
+# configure_memory: running out of memory must not freeze the VM. Agents run in
+# parallel, and a few memory-hungry ones can use all the RAM there is. The EC2
+# build's layers, so that the biggest process dies and the rest carries on:
+# 1. Swap absorbs spikes (configure_swap).
+# 2. Your processes (agents, Orca, your desktop session) are throttled into
+#    swap past 85% of RAM and OOM-killed inside their own slice past 92%,
+#    leaving the rest for the system.
+# 3. earlyoom kills the largest process before the whole machine thrashes, and
+#    never the ways in: the desktop itself, and sshd. (systemd strips the outer
+#    quotes and splits EARLYOOM_ARGS on whitespace: no spaces in the regex.)
+# 4. Ubuntu Desktop's own killer, systemd-oomd, is turned off. It kills a whole
+#    cgroup at a time, and the throttling in layer 2 is exactly the pressure it
+#    acts on: it would take out a terminal with every agent in it, or all of
+#    Orca, where earlyoom takes one process. The EC2 build's Ubuntu Server has
+#    no systemd-oomd. Masked, not just disabled: the units it watches start it.
+#    Undo with: sudo systemctl unmask --now systemd-oomd.service systemd-oomd.socket
+# Not carried over: protecting the Session Manager agent, which a VM doesn't have.
+configure_memory() {
+  banner "Configure Memory Limits"
+  configure_swap
+
+  local dir
+  dir="/etc/systemd/system/user-$(id -u).slice.d"
+  sudo install -d "$dir"
+  printf '%s\n' '[Slice]' 'MemoryHigh=85%' 'MemoryMax=92%' \
+    | sudo tee "$dir/50-memory.conf" >/dev/null
+  log "your processes are throttled past 85% of RAM and killed past 92%."
+
+  # shellcheck disable=SC2016  # the regex's $ is meant literally
+  echo 'EARLYOOM_ARGS="-r 3600 --avoid ^(sshd|gnome-shell|Xwayland)$"' \
+    | sudo tee /etc/default/earlyoom >/dev/null
+
+  if pkg_installed systemd-oomd; then
+    if sudo systemctl mask --now systemd-oomd.service systemd-oomd.socket >/dev/null 2>&1; then
+      log "systemd-oomd turned off: earlyoom is the one out-of-memory killer."
+    else
+      log "WARNING: couldn't turn systemd-oomd off; it and earlyoom will both act."
+    fi
+  fi
+
+  sudo systemctl daemon-reload
+  sudo systemctl enable earlyoom
+  sudo systemctl restart earlyoom
+  log "earlyoom running."
+}
+
+# configure_git_guardrails: a repository's own git hooks don't run; hooks come
+# only from a folder root manages. A cloned repo can't then run code on your
+# commit, checkout or push. Git LFS still works: its hooks go in that folder.
+configure_git_guardrails() {
+  banner "Configure Git Guardrails"
+  sudo install -d /etc/git/hooks
+  sudo git config --system core.hooksPath /etc/git/hooks
+  # The git-lfs package writes the lfs filter to /etc/gitconfig when apt
+  # installs it. `git lfs install --system` adds the hooks (pre-push uploads LFS
+  # files), but only when run inside a repo, and then into core.hooksPath: so
+  # run it from an empty one. Root's own, or git would refuse it as someone
+  # else's repo.
+  local lfs_repo
+  lfs_repo="$(sudo mktemp -d)"
+  sudo git -C "$lfs_repo" init -q
+  sudo git -C "$lfs_repo" lfs install --system >/dev/null
+  sudo rm -rf "$lfs_repo"
+  # Without this, pre-push asks GitHub's LFS lock API on every push, even in
+  # repos without LFS, and refuses the push if that call fails. Nobody uses LFS
+  # locks.
+  sudo git config --system lfs.locksverify false
+  log "git hooks run only from /etc/git/hooks."
+}
+
+# configure_claude_guardrails: Claude Code's managed settings, which no user or
+# project setting overrides. Agents can't skip permission prompts, whatever
+# flags they are launched with. They start in auto mode (a classifier reviews
+# each action), so unattended work doesn't stall. Orca's orchestration commands
+# are allowed outright.
+configure_claude_guardrails() {
+  banner "Configure Claude Code Guardrails"
+  sudo install -d /etc/claude-code
+  sudo tee /etc/claude-code/managed-settings.json >/dev/null <<'JSON'
+{
+  "skipAutoPermissionPrompt": true,
+  "permissions": {
+    "disableBypassPermissionsMode": "disable",
+    "defaultMode": "auto",
+    "allow": ["Bash(orca orchestration:*)", "Bash(orca-ide orchestration:*)"]
+  }
+}
+JSON
+  log "wrote /etc/claude-code/managed-settings.json."
+}
+
+# bwrap_works: true if bubblewrap can build a sandbox in its own user namespace
+# here, which is what Codex's Linux sandbox does.
+bwrap_works() {
+  bwrap --unshare-user --unshare-pid --unshare-net --ro-bind / / --proc /proc --dev /dev \
+    true >/dev/null 2>&1
+}
+
+# configure_codex: Codex runs unattended inside its workspace sandbox, never
+# with full access.
+# - The sandbox runs on bubblewrap. Ubuntu restricts unprivileged user
+#   namespaces, so bwrap needs an AppArmor profile that allows them, or every
+#   sandboxed command fails with "setting up uid map: Permission denied".
+#   Ubuntu 26.04 ships one (bwrap-userns-restrict); on 24.04 this writes the
+#   EC2 build's. Both are named "bwrap", so never write ours next to Ubuntu's.
+# - /etc/codex/requirements.toml refuses danger-full-access, whatever asks.
+# - ~/.codex/config.toml: no approval prompts; the repos folder and tool caches
+#   are writable; network is on, for git and gh. Written only when there isn't
+#   one: Codex keeps its own state in that file (folders you've trusted).
+# Must run after install_packages (bubblewrap).
+configure_codex() {
+  banner "Configure Codex"
+
+  if bwrap_works; then
+    log "bubblewrap can make sandboxes; no AppArmor change needed."
+  elif [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
+    log "WARNING: bubblewrap can't make a sandbox, even under Ubuntu's AppArmor profile"
+    log "         for it: Codex's sandboxed commands may fail."
+  else
+    sudo tee /etc/apparmor.d/bwrap >/dev/null <<'APPARMOR'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}
+APPARMOR
+    sudo apparmor_parser -r /etc/apparmor.d/bwrap
+    if bwrap_works; then
+      log "wrote an AppArmor profile that lets bubblewrap make sandboxes."
+    else
+      log "WARNING: bubblewrap still can't make a sandbox: Codex's sandboxed commands may fail."
+    fi
+  fi
+
+  sudo install -d /etc/codex
+  echo 'allowed_sandbox_modes = ["read-only", "workspace-write"]' \
+    | sudo tee /etc/codex/requirements.toml >/dev/null
+  log "wrote /etc/codex/requirements.toml."
+
+  local config="$HOME/.codex/config.toml" repos
+  if [ -e "$config" ]; then
+    log "$config exists; leaving it as it is."
+    return 0
+  fi
+  repos="$HOME/${REPOS_FOLDER:?ask_questions sets the repos folder}"
+  mkdir -p "$repos" "$HOME/.codex" "$HOME/.cache" "$HOME/.local/share/uv" "$HOME/.npm"
+  cat >"$config" <<TOML
+approval_policy = "never"
+sandbox_mode = "workspace-write"
+
+[sandbox_workspace_write]
+network_access = true
+writable_roots = ["$repos", "$HOME/.cache", "$HOME/.local/share/uv", "$HOME/.npm"]
+TOML
+  log "wrote $config (Codex may write in $repos)."
+}
+
+# install_github_cli: gh from GitHub's own apt repository, which stays current;
+# apt then keeps it updated with everything else.
+install_github_cli() {
+  banner "Install GitHub CLI"
+  if pkg_installed gh; then
+    log "gh already installed ($(gh --version | head -n1)); skipping."
+    return 0
+  fi
+  local keyring=/etc/apt/keyrings/githubcli-archive-keyring.gpg
+  sudo install -d -m 0755 /etc/apt/keyrings
+  curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+    | sudo tee "$keyring" >/dev/null
+  sudo chmod 0644 "$keyring"
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=$keyring] https://cli.github.com/packages stable main" \
+    | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+  apt_get update
+  apt_get install -y gh
+  log "gh installed."
+}
+
+# install_aws_cli: AWS CLI v2, from AWS's installer for this machine's
+# architecture (Ubuntu has no package for v2).
+install_aws_cli() {
+  banner "Install AWS CLI"
+  if have aws; then
+    log "aws already installed ($(aws --version 2>&1)); skipping."
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp -d)"
+  log "downloading AWS CLI v2 ($(uname -m))..."
+  curl -fsSL -o "$tmp/awscli.zip" "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip"
+  unzip -q "$tmp/awscli.zip" -d "$tmp"
+  sudo "$tmp/aws/install" --update
+  rm -rf "$tmp"
+  log "aws installed."
+}
+
+# install_node: Node.js $NODE_MAJOR from NodeSource's apt repository.
+install_node() {
+  banner "Install Node.js"
+  if have node && [ "$(node --version | sed 's/^v//; s/\..*//')" = "$NODE_MAJOR" ]; then
+    log "Node.js $(node --version) already installed; skipping."
+    return 0
+  fi
+  log "adding NodeSource's repository for Node.js $NODE_MAJOR..."
+  curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | sudo -E bash -
+  apt_get install -y nodejs
+  log "Node.js $(node --version) installed."
+}
+
+# install_pnpm: pnpm through Corepack, which comes with Node 24. In a repo, the
+# pnpm on PATH runs the version in package.json's "packageManager" field,
+# checked against its pinned hash if it has one, otherwise against npm's signing
+# keys. Outside one, it runs Corepack's built-in default version, not npm's
+# latest (which would skip a minimum release age set for npm or pnpm). Corepack
+# fetches each version on first use, without asking first. The settings go in
+# /etc/environment (logins) and /etc/environment.d (systemd user services).
+install_pnpm() {
+  [ "$WITH_PNPM" = 1 ] || return 0
+  banner "Install pnpm"
+  local line settings=(COREPACK_DEFAULT_TO_LATEST=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0)
+  sudo corepack enable pnpm
+  for line in "${settings[@]}"; do
+    grep -qxF "$line" /etc/environment 2>/dev/null \
+      || echo "$line" | sudo tee -a /etc/environment >/dev/null
+  done
+  sudo install -d -m 0755 /etc/environment.d
+  printf '%s\n' "${settings[@]}" | sudo tee /etc/environment.d/50-corepack.conf >/dev/null
+  log "pnpm enabled through Corepack."
+}
+
+# install_uv: Astral's uv, for Python versions and environments, into
+# ~/.local/bin. Its installer also adds that folder to your shell's PATH.
+install_uv() {
+  banner "Install uv"
+  if have uv; then
+    log "uv already installed ($(uv --version)); skipping."
+    return 0
+  fi
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  log "uv installed."
+}
+
+# install_claude: Claude Code, from Anthropic's installer, into ~/.local/bin.
+# It keeps itself up to date. Logging in is yours to do afterwards.
+install_claude() {
+  banner "Install Claude Code"
+  if have claude; then
+    log "claude already installed ($(claude --version 2>/dev/null | head -n1)); skipping."
+    return 0
+  fi
+  curl -fsSL https://claude.ai/install.sh | bash
+  log "claude installed."
+}
+
+# install_codex: OpenAI's Codex CLI, from its installer, into ~/.local/bin.
+# Logging in is yours to do afterwards.
+install_codex() {
+  banner "Install Codex"
+  if have codex; then
+    log "codex already installed ($(codex --version 2>/dev/null | head -n1)); skipping."
+    return 0
+  fi
+  curl -fsSL https://chatgpt.com/codex/install.sh | sh
+  log "codex installed."
+}
+
+# install_playwright: Google Chrome from Google's apt repository, and the
+# Playwright MCP registered with Claude for your user. The MCP launches the
+# installed Chrome (/opt/google/chrome/chrome); Chrome's package brings the
+# libraries headless Chrome needs. Playwright itself runs through npx. Must run
+# after install_claude and install_node.
+install_playwright() {
+  [ "$WITH_PLAYWRIGHT" = 1 ] || return 0
+  banner "Install Chrome and the Playwright MCP"
+
+  if pkg_installed google-chrome-stable; then
+    log "Google Chrome already installed; skipping."
+  else
+    local key=/etc/apt/keyrings/google-chrome.asc
+    sudo install -d -m 0755 /etc/apt/keyrings
+    curl -fsSL https://dl.google.com/linux/linux_signing_key.pub | sudo tee "$key" >/dev/null
+    sudo chmod 0644 "$key"
+    # Chrome's install swaps this list for its own google-chrome.sources.
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=$key] https://dl.google.com/linux/chrome/deb/ stable main" \
+      | sudo tee /etc/apt/sources.list.d/google-chrome.list >/dev/null
+    apt_get update
+    apt_get install -y google-chrome-stable
+    log "Google Chrome installed."
+  fi
+  # unattended-upgrades patches Ubuntu's origins only unless told to add Google's.
+  echo 'Unattended-Upgrade::Origins-Pattern { "origin=Google LLC"; };' \
+    | sudo tee /etc/apt/apt.conf.d/51workstation-google-chrome >/dev/null
+
+  # User-scope MCP servers are kept in ~/.claude.json.
+  if jq -e '.mcpServers.playwright' "$HOME/.claude.json" >/dev/null 2>&1; then
+    log "Playwright MCP already registered with Claude; skipping."
+  else
+    log "registering the Playwright MCP with Claude..."
+    claude mcp add --scope user playwright -- npx "@playwright/mcp@$PLAYWRIGHT_MCP_VERSION" --headless
+  fi
+}
+
+# configure_groups: let you run Docker without sudo, and use /dev/kvm where the
+# VM has it. Group changes apply from your next login.
+configure_groups() {
+  banner "Configure Groups"
+  local user group
+  user="$(id -un)"
+  for group in docker kvm; do
+    getent group "$group" >/dev/null || continue
+    if id -nG "$user" | tr ' ' '\n' | grep -qx "$group"; then
+      log "already in the $group group; skipping."
+    else
+      log "adding $user to the $group group..."
+      sudo usermod -aG "$group" "$user"
+    fi
+  done
+}
+
+# final_notice: the last thing main() does: a boxed list of what's left for you
+# to do, starting with logging out and back in so the new group memberships and
+# PATH take effect.
+final_notice() {
+  boxed_notice \
+    "Setup complete!" \
+    "" \
+    "1. Log out and log back in (or reboot) so that your" \
+    "   new group memberships and PATH take effect." \
+    "2. Log in to Claude: run 'claude', then /login." \
+    "3. Log in to Codex: run 'codex login'."
+}
+
+# --- main -------------------------------------------------------------------
+
+main() {
+  banner "Meridian Workstation Setup"
+  preflight
+  ask_questions
+  configure_sudo
+  configure_apt
+  upgrade_packages
+  install_packages
+  configure_memory
+  configure_git_guardrails
+  install_github_cli
+  install_aws_cli
+  install_node
+  install_pnpm
+  install_uv
+  # Each agent's guardrails go in before the agent does.
+  configure_claude_guardrails
+  install_claude
+  configure_codex
+  install_codex
+  install_playwright
+  configure_groups
+  final_notice
+}
+
+case "${1:-}" in
+  "" | --setup) main ;;
+  -h | --help) printf 'usage: setup.sh\n' ;;
+  *) printf 'unknown option: %s\nusage: setup.sh\n' "$1" >&2; exit 2 ;;
+esac
