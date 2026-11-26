@@ -51,6 +51,8 @@ settled isn't asked about again.
 - Gives you passwordless `sudo`, as on the EC2 workstations.
 - Sets your git identity, if git has none.
 - Sets up git and `gh` to reach GitHub with your token.
+- Installs [Orca](https://github.com/stablyai/orca) and runs its server, for
+  the Orca app on your Mac (see [Orca](#orca)).
 
 Optional, each asked about at the start:
 
@@ -85,6 +87,31 @@ saves it to `~/.config/github/token`, readable only by you. From there:
 When the token expires, make a new one and replace the file's contents (or
 delete the file and run the setup again). Each run checks the token and says if
 GitHub no longer accepts it.
+
+## Orca
+
+Orca's server runs on the VM as a service of yours: it starts with the VM and
+keeps running while you're logged out. The Orca app on your Mac connects to it
+directly, over the private network the Mac shares with its VMs; the server
+accepts local addresses only.
+
+To connect the app, once, run this on the VM:
+
+```sh
+workstation-pair
+```
+
+and paste the link it prints into the Orca app: Settings → Remote Orca Servers
+→ Add Server. The link names the VM as `<hostname>.local`. If the Mac can't
+find that name, give the VM's address instead (`hostname -I` shows it):
+`workstation-pair 192.168.64.5`.
+
+The setup installs Orca's latest release, and leaves an Orca that is already
+installed as it is. The app on your Mac updates itself; to move the VM to a
+given release, name it: `ORCA_VERSION=1.4.278 ./setup.sh`.
+
+A copy of the VM (a duplicate in MokaRig) has the original's pairing identity,
+so don't run a copy alongside its original with both paired.
 
 ## Memory limits
 
@@ -125,3 +152,4 @@ anything that is already running as you: with `sudo` and Docker, that is root.
    memberships and `PATH` take effect.
 2. Log in to Claude: run `claude`, then `/login`.
 3. Log in to Codex: run `codex login`.
+4. Connect the Orca app on your Mac: run `workstation-pair` (see [Orca](#orca)).

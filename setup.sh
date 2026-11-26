@@ -57,6 +57,15 @@ MIN_UBUNTU="24.04"
 # workstations.
 PLAYWRIGHT_MCP_VERSION="0.0.83"
 
+# Orca: the release to install, and the port its server listens on (Orca's
+# usual one). Without ORCA_VERSION in the environment, the latest release is
+# installed, and an Orca that is already installed is left as it is; with it,
+# that release is installed whatever is there. The Orca app on your Mac keeps
+# itself up to date, so to move the VM along with it:
+#   ORCA_VERSION=1.4.278 ./setup.sh
+ORCA_VERSION="${ORCA_VERSION:-}"
+ORCA_PORT=6768
+
 # The optional tools, the two an EC2 workstation gets only when its "tools"
 # setting lists them: 1 = install. Set by ask_questions.
 WITH_PNPM=0
@@ -916,6 +925,110 @@ install_playwright() {
   fi
 }
 
+# install_orca: Orca (its headless server and CLI) from the .deb on its GitHub
+# releases, and the name its skills and scripts call it by: the Linux CLI is
+# orca-ide, they call orca.
+install_orca() {
+  banner "Install Orca"
+  local have_version="" want="$ORCA_VERSION" tmp deb
+  if pkg_installed orca-ide; then
+    have_version="$(dpkg-query -W -f='${Version}' orca-ide)"
+  fi
+  if [ -n "$have_version" ] && { [ -z "$want" ] || [ "$want" = "$have_version" ]; }; then
+    log "Orca $have_version already installed; skipping."
+  else
+    if [ -z "$want" ]; then
+      want="$(curl -fsSL https://api.github.com/repos/stablyai/orca/releases/latest | jq -r '.tag_name // empty')" \
+        || want=""
+      want="${want#v}"
+      [ -n "$want" ] || die "couldn't find Orca's latest release on GitHub; name one: ORCA_VERSION=x.y.z"
+    fi
+    deb="orca-ide_${want}_$(dpkg --print-architecture).deb"
+    tmp="$(mktemp -d)"
+    chmod 755 "$tmp"   # apt's own download user reads the file
+    log "downloading Orca $want..."
+    curl -fsSL -o "$tmp/$deb" "https://github.com/stablyai/orca/releases/download/v${want}/$deb"
+    apt_get install -y "$tmp/$deb"
+    rm -rf "$tmp"
+    log "Orca $want installed."
+  fi
+  sudo ln -sfn /usr/bin/orca-ide /usr/local/bin/orca
+}
+
+# configure_orca_server: Orca's server as a service of yours that starts with
+# the VM and keeps running while you're logged out, so the Orca app on your Mac
+# can connect at any time.
+# - The Mac connects to it directly, over the private network the Mac and its
+#   VMs share. (The EC2 workstations listen on loopback only, behind an SSH
+#   tunnel: there, the network between is not yours.) --bind 0.0.0.0 listens on
+#   that network; --refuse-public keeps to local addresses whatever is paired.
+# - A client needs a link from `orca pair` on this machine to get in.
+#   workstation-pair, as on EC2, prints one that names this VM as
+#   <hostname>.local, which the Mac finds by mDNS (avahi) whatever address the
+#   VM is given.
+# - --supervise lets Orca restart its own server, and wait out its updates.
+# A running server is restarted only when its unit changes: a restart
+# interrupts what's connected.
+configure_orca_server() {
+  banner "Configure Orca Server"
+  local user unit=/etc/systemd/user/orca-serve.service tmp changed=0
+  user="$(id -un)"
+
+  apt_get install -y avahi-daemon
+  sudo loginctl enable-linger "$user"
+
+  tmp="$(mktemp)"
+  cat >"$tmp" <<UNIT
+[Unit]
+Description=Orca headless runtime
+[Service]
+ExecStart=/usr/bin/orca-ide serve --supervise --bind 0.0.0.0 --port $ORCA_PORT --refuse-public
+Restart=on-failure
+[Install]
+WantedBy=default.target
+UNIT
+  if ! sudo cmp -s "$tmp" "$unit"; then
+    sudo install -m 0644 "$tmp" "$unit"
+    changed=1
+  fi
+  rm -f "$tmp"
+
+  sudo tee /usr/local/bin/workstation-pair >/dev/null <<'SH'
+#!/bin/bash
+# Print a link that pairs the Orca app on your Mac with this VM's Orca server.
+# Needed once: Orca remembers the pairing. Nothing restarts.
+#   workstation-pair            the link names this VM as <hostname>.local
+#   workstation-pair <address>  ... or as the host or IP you give (see `hostname -I`)
+set -uo pipefail
+address="${1:-$(hostname).local}"
+orca-ide pair --address "$address" || exit
+mkdir -p "$HOME/.config/orca" && touch "$HOME/.config/orca/.workstation-paired"   # quiets the setup's reminder
+cat <<EOF
+
+In the Orca app on your Mac: Settings -> Remote Orca Servers -> Add Server,
+and paste the link above. Don't paste it anywhere else: it lets a device pair
+with this VM. If the Mac can't find $address, run: workstation-pair <the VM's IP>
+EOF
+SH
+  sudo chmod 755 /usr/local/bin/workstation-pair
+
+  sudo systemctl --global enable orca-serve.service >/dev/null 2>&1 \
+    || log "WARNING: couldn't enable orca-serve for logins."
+  if ! systemctl --user daemon-reload 2>/dev/null; then
+    log "WARNING: no user session to start Orca's server in; it starts at your next login."
+    return 0
+  fi
+  if ! systemctl --user is-active --quiet orca-serve.service; then
+    systemctl --user start orca-serve.service
+    log "Orca's server started (port $ORCA_PORT)."
+  elif [ "$changed" = 1 ]; then
+    systemctl --user restart orca-serve.service
+    log "Orca's server restarted with its new settings (port $ORCA_PORT)."
+  else
+    log "Orca's server already running (port $ORCA_PORT)."
+  fi
+}
+
 # configure_groups: let you run Docker without sudo, and use /dev/kvm where the
 # VM has it. Group changes apply from your next login.
 configure_groups() {
@@ -948,6 +1061,10 @@ final_notice() {
   if [ ! -s "$GITHUB_TOKEN_FILE" ]; then
     lines+=("- GitHub: no token yet. Run this again to add one.")
   fi
+  if [ ! -f "$HOME/.config/orca/.workstation-paired" ]; then
+    lines+=("- Orca, once: run 'workstation-pair' and paste the link"
+      "  into the Orca app on your Mac.")
+  fi
   boxed_notice "${lines[@]}"
 }
 
@@ -977,6 +1094,8 @@ main() {
   configure_codex
   install_codex
   install_playwright
+  install_orca
+  configure_orca_server
   configure_groups
   final_notice
 }
