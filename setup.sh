@@ -92,13 +92,31 @@ log() {
 # die <message>: report an error and stop.
 die() {
   printf '[setup] error: %s\n' "$*" >&2
+  STEP=""   # the message above says it all: on_exit adds nothing
   exit 1
 }
+
+# STEP is the step under way (banner sets it). on_exit runs whenever the script
+# exits: it stops the sudo refresher started in preflight and, when a command
+# failed, says in which step. `set -e` stops the script at a failed command but
+# says nothing itself, which would leave you at a bare shell prompt.
+STEP=""
+SUDO_KEEPALIVE_PID=""
+on_exit() {
+  local status=$?
+  [ -z "$SUDO_KEEPALIVE_PID" ] || kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+  if [ "$status" -ne 0 ] && [ -n "$STEP" ]; then
+    printf '\n[setup] error: stopped during "%s" (exit status %s).\n' "$STEP" "$status" >&2
+    printf '[setup] Once the cause is fixed, run this again: finished steps are skipped.\n' >&2
+  fi
+}
+trap on_exit EXIT
 
 # banner <title>: blank line + full-width rule + title, on stderr, in the accent
 # color. Sets off each step so it's easy to spot in the scroll.
 banner() {
   local width line
+  STEP="$1"
   width=$(tput cols 2>/dev/null) || width=40
   [ -n "$width" ] || width=40
   line=$(printf '─%.0s' $(seq 1 "$width"))
@@ -208,7 +226,6 @@ preflight() {
   # halfway to ask again.
   ( while sudo -n -v 2>/dev/null; do sleep 60; done ) &
   SUDO_KEEPALIVE_PID=$!
-  trap 'kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true' EXIT
 }
 
 # ask_questions: everything this script asks, in one place at the start, so the
@@ -617,14 +634,17 @@ install_claude() {
 }
 
 # install_codex: OpenAI's Codex CLI, from its installer, into ~/.local/bin.
-# Logging in is yours to do afterwards.
+# Logging in is yours to do afterwards. CODEX_NON_INTERACTIVE keeps the
+# installer from asking, on the terminal, whether to start Codex now: this run
+# is unattended from here, and a Codex started with the installer's pipe as its
+# stdin fails ("stdin is not a terminal"), which stopped the whole setup.
 install_codex() {
   banner "Install Codex"
   if have codex; then
     log "codex already installed ($(codex --version 2>/dev/null | head -n1)); skipping."
     return 0
   fi
-  curl -fsSL https://chatgpt.com/codex/install.sh | sh
+  curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
   log "codex installed."
 }
 
