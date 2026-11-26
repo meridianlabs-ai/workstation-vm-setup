@@ -84,6 +84,12 @@ SENTINEL_PROXY_URL="http://127.0.0.1:8080"
 # by ask_questions.
 WITH_SENTINEL_PROXY=0
 
+# 1 = turn on the SSH server, so you can log in from your Mac's terminal or
+# with VS Code's Remote-SSH. SSH_PUBLIC_KEY is the Mac's public key to let in,
+# if you gave one. Both set by ask_questions.
+WITH_SSH=0
+SSH_PUBLIC_KEY=""
+
 # Environment for every login (ENVIRONMENT_FILE) and for your systemd user
 # services, such as Orca's agents (ENVIRONMENT_D). SYSTEM_ENV_CHANGED becomes 1
 # when a run changes either: only new sessions, and after a reboot Orca, see it.
@@ -342,6 +348,18 @@ unset_system_env() {
   SYSTEM_ENV_CHANGED=1
 }
 
+# valid_public_key <text>: true if it has the shape of an SSH public key (the
+# contents of a .pub file): a key type, the key, and perhaps a comment.
+valid_public_key() {
+  printf '%s' "$1" | grep -Eq \
+    '^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) [A-Za-z0-9+/=]+( .*)?$'
+}
+
+# has_authorized_key: true if an SSH key is already let in to your account.
+has_authorized_key() {
+  grep -qE '^(ssh-|ecdsa-|sk-)' "$HOME/.ssh/authorized_keys" 2>/dev/null
+}
+
 # repo_slug <text>: echo the owner/name of a GitHub repo given as owner/name, an
 # https://github.com/ URL or the git@github.com: form; false for anything else.
 repo_slug() {
@@ -487,6 +505,25 @@ ask_questions() {
 
   if want sentinel-proxy "Run a sentinel proxy here, and send Claude and OpenAI API traffic through it? (it stops requests that carry credentials)"; then
     WITH_SENTINEL_PROXY=1
+  fi
+
+  if want ssh "Turn on SSH, to log in from your Mac's terminal or VS Code?"; then
+    WITH_SSH=1
+    # Asked once, and only while no key is let in: the key itself is kept in
+    # ~/.ssh/authorized_keys, the answers file only notes that you were asked.
+    if ! has_authorized_key && ! answer_get ssh-key >/dev/null; then
+      ASKED=1
+      printf '\nSSH here takes keys, not passwords. On your Mac, copy your public key with\n' >&2
+      printf '  %spbcopy < ~/.ssh/id_ed25519.pub%s\n' "$ACCENT" "$RESET" >&2
+      printf '(if there is none, make one first with: ssh-keygen -t ed25519) and paste it here.\n' >&2
+      while :; do
+        ask_default "Your Mac's public SSH key (ENTER to add one later)" SSH_PUBLIC_KEY ""
+        [ -z "$SSH_PUBLIC_KEY" ] && break
+        valid_public_key "$SSH_PUBLIC_KEY" && break
+        log "that isn't a public key: paste the one line of the .pub file (it starts ssh-ed25519 or ssh-rsa)."
+      done
+      if [ -n "$SSH_PUBLIC_KEY" ]; then answer_set ssh-key given; else answer_set ssh-key none; fi
+    fi
   fi
 
   if ! REPOS_FOLDER="$(answer_get repos-folder)" || ! valid_folder "$REPOS_FOLDER"; then
@@ -1106,6 +1143,66 @@ install_playwright() {
   fi
 }
 
+# configure_ssh: if you asked for it (ask_questions), the SSH server, so you
+# can log in from your Mac: `ssh <hostname>.local`, or VS Code's Remote-SSH.
+# - Keys only, as on the EC2 workstations, once a key is let in: the one you
+#   pasted, or any already in ~/.ssh/authorized_keys. Our settings go in a file
+#   of their own that sorts first in sshd_config.d: sshd keeps the first value
+#   it reads for each setting.
+# - With no key yet, password login stays on, or SSH would let nobody in. That
+#   is also the easy way to add a key: `ssh-copy-id` from the Mac; the next run
+#   then makes it keys only.
+configure_ssh() {
+  [ "$WITH_SSH" = 1 ] || return 0
+  banner "Configure SSH"
+  local keys="$HOME/.ssh/authorized_keys" conf=/etc/ssh/sshd_config.d/10-workstation.conf
+  apt_get install -y openssh-server
+
+  if [ -n "$SSH_PUBLIC_KEY" ]; then
+    mkdir -p "$HOME/.ssh"
+    chmod 700 "$HOME/.ssh"
+    touch "$keys"
+    chmod 600 "$keys"
+    if grep -qxF "$SSH_PUBLIC_KEY" "$keys"; then
+      log "your key is already let in."
+    else
+      printf '%s\n' "$SSH_PUBLIC_KEY" >>"$keys"
+      log "your key is let in ($keys)."
+    fi
+  fi
+
+  if has_authorized_key; then
+    printf '%s\n' '# Written by workstation-vm-setup: keys only.' \
+      'PasswordAuthentication no' 'KbdInteractiveAuthentication no' \
+      | sudo tee "$conf" >/dev/null
+  else
+    sudo rm -f "$conf"
+  fi
+  # Never leave sshd with settings it can't read: it would let nobody in.
+  if ! sudo sshd -t; then
+    sudo rm -f "$conf"
+    log "WARNING: sshd rejected the keys-only settings; they are removed again."
+  fi
+
+  # Ubuntu runs sshd from a socket or as a service, by release: start whichever
+  # the package set up if neither is running, and have a running one re-read
+  # its settings.
+  if ! systemctl is-active --quiet ssh.socket && ! systemctl is-active --quiet ssh.service; then
+    sudo systemctl enable --now ssh.service
+  fi
+  sudo systemctl try-reload-or-restart ssh.service || true
+
+  if sudo test -f "$conf"; then
+    log "SSH is on, with keys only: ssh $(id -un)@$(hostname).local"
+  elif has_authorized_key; then
+    log "SSH is on. It takes your key, and (see the warning above) passwords too."
+  else
+    log "WARNING: SSH is on, but no key is let in yet, so it takes your password."
+    log "         From your Mac: ssh-copy-id $(id -un)@$(hostname).local, then run this again"
+    log "         to make it keys only."
+  fi
+}
+
 # sentinel_compose <args>...: docker compose for the sentinel proxy's project.
 # As root: you aren't in the docker group until your next login.
 sentinel_compose() {
@@ -1479,6 +1576,7 @@ main() {
   configure_codex
   install_codex
   install_playwright
+  configure_ssh
   configure_sentinel_proxy
   install_orca
   configure_orca_server

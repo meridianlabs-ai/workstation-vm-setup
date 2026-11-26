@@ -67,6 +67,7 @@ Optional, each asked about at the start:
   `package.json` names in `packageManager`.
 - **Google Chrome and the Playwright MCP**, registered with Claude for your
   user.
+- **SSH**, to log in from your Mac's terminal or VS Code (see [SSH](#ssh)).
 - **A sentinel proxy** that model API traffic goes through (see
   [Sentinel proxy](#sentinel-proxy)).
 
@@ -108,6 +109,20 @@ That repo is cloned into your repos folder too, and on every run of the setup
 it is updated and its `setup.sh` run, last of all, so it can replace what the
 steps before it wrote. Write it to be safe to re-run. If it fails, that is
 reported and the rest of the setup stands.
+
+## SSH
+
+If you ask for it, the setup turns on the SSH server, so from your Mac you can
+`ssh <hostname>.local` (your user name there, if it differs: `ssh you@...`) or
+open the VM with VS Code's Remote-SSH.
+
+It takes keys, not passwords, as on the EC2 workstations. The setup asks for
+your Mac's public key; copy it on the Mac with `pbcopy < ~/.ssh/id_ed25519.pub`
+(make one first with `ssh-keygen -t ed25519` if you have none) and paste it.
+
+If you skip the key, SSH takes your password until a key is let in. Add one
+from the Mac with `ssh-copy-id <hostname>.local`, then run the setup again: it
+finds the key and turns password login off.
 
 ## Sentinel proxy
 
