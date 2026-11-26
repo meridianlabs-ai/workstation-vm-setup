@@ -242,30 +242,32 @@ confirm() {
 
 # ask_default <prompt> <varname> <default>: read a line from the terminal into
 # the named variable; ENTER (or no terminal at all) takes <default>, which may
-# be empty.
+# be empty. This function's own variables are all named __ask_*: a local here
+# with the caller's variable's name would take the answer and leave the
+# caller's unset.
 ask_default() {
-  local prompt="$1" __var="$2" default="$3" reply=""
-  if [ -n "$default" ]; then
-    printf '%s%s [%s]: %s' "$ACCENT" "$prompt" "$default" "$RESET" >&2
+  local __ask_prompt="$1" __ask_var="$2" __ask_default="$3" __ask_reply=""
+  if [ -n "$__ask_default" ]; then
+    printf '%s%s [%s]: %s' "$ACCENT" "$__ask_prompt" "$__ask_default" "$RESET" >&2
   else
-    printf '%s%s: %s' "$ACCENT" "$prompt" "$RESET" >&2
+    printf '%s%s: %s' "$ACCENT" "$__ask_prompt" "$RESET" >&2
   fi
-  if ! { read -r reply </dev/tty; } 2>/dev/null; then
-    reply=""
+  if ! { read -r __ask_reply </dev/tty; } 2>/dev/null; then
+    __ask_reply=""
     printf '\n' >&2
   fi
-  [ -n "$reply" ] || reply="$default"
-  printf -v "$__var" '%s' "$reply"
+  [ -n "$__ask_reply" ] || __ask_reply="$__ask_default"
+  printf -v "$__ask_var" '%s' "$__ask_reply"
 }
 
 # ask_secret <prompt> <varname>: like ask_default with no default, but what is
 # typed isn't shown. ENTER (or no terminal at all) gives an empty answer.
 ask_secret() {
-  local prompt="$1" __var="$2" reply=""
-  printf '%s%s: %s' "$ACCENT" "$prompt" "$RESET" >&2
-  { read -rs reply </dev/tty; } 2>/dev/null || reply=""
+  local __ask_prompt="$1" __ask_var="$2" __ask_reply=""   # __ask_*: see ask_default
+  printf '%s%s: %s' "$ACCENT" "$__ask_prompt" "$RESET" >&2
+  { read -rs __ask_reply </dev/tty; } 2>/dev/null || __ask_reply=""
   printf '\n' >&2   # the ENTER wasn't echoed either
-  printf -v "$__var" '%s' "$reply"
+  printf -v "$__ask_var" '%s' "$__ask_reply"
 }
 
 # answer_get <key>: echo the answer an earlier run kept; false if there is none.
@@ -448,8 +450,12 @@ preflight() {
   fi
 
   log "Ubuntu $version on $(dpkg --print-architecture), as $(id -un)."
-  log "some steps need root: sudo may ask for your password."
-  sudo -v
+  # Once an earlier run has set up passwordless sudo there is nothing to ask;
+  # `sudo -v` would ask all the same.
+  if ! sudo -n true 2>/dev/null; then
+    log "some steps need root: sudo will ask for your password."
+    sudo -v
+  fi
   # sudo forgets the password after a few minutes, less than the installs take.
   # Refresh it in the background until this script exits, so nothing stops
   # halfway to ask again.
@@ -463,7 +469,7 @@ preflight() {
 # ($ANSWERS_FILE), and what is already installed or set needs no answer.
 ask_questions() {
   banner "A Few Questions"
-  local reply item slug list
+  local reply="" item slug list=""
 
   if have pnpm || want pnpm "Install pnpm (through Node's Corepack)?"; then
     WITH_PNPM=1
