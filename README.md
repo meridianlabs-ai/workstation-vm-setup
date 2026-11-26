@@ -30,8 +30,10 @@ can't leave you running half a script. From a checkout of this repo,
 `./setup.sh` does the same.
 
 It asks its questions at the start, then runs without asking: your `sudo`
-password, a Y/n for each optional tool, and the folder under `~/` that holds
-your repos. It is idempotent, so re-running is safe, and what an earlier run
+password, a Y/n for each optional tool, the folder under `~/` that holds your
+repos, your name and email for git, and a GitHub token (see
+[GitHub access](#github-access); have one ready, or press ENTER and add it on a
+later run). It is idempotent, so re-running is safe, and what an earlier run
 settled isn't asked about again.
 
 ## What it does
@@ -47,13 +49,42 @@ settled isn't asked about again.
   `~/.local/bin`.
 - Adds you to the `docker` group (and `kvm`, where the VM has it).
 - Gives you passwordless `sudo`, as on the EC2 workstations.
+- Sets your git identity, if git has none.
+- Sets up git and `gh` to reach GitHub with your token.
 
 Optional, each asked about at the start:
 
+- **Zsh as your login shell, with [oh-my-zsh](https://ohmyz.sh)** (Zsh is the
+  Mac's default). An existing `~/.zshrc` is kept as `~/.zshrc.pre-oh-my-zsh`.
 - **pnpm**, through Node's Corepack: in a repo, `pnpm` runs the version its
   `package.json` names in `packageManager`.
 - **Google Chrome and the Playwright MCP**, registered with Claude for your
   user.
+
+## GitHub access
+
+GitHub is reached over HTTPS with a fine-grained personal access token, not an
+SSH key or a `gh` login. The token reaches only the repositories you pick, so
+that is all an agent running in the VM can reach.
+
+Make one at
+[github.com/settings/personal-access-tokens/new](https://github.com/settings/personal-access-tokens/new):
+
+- **Resource owner:** the organization whose repositories you work on.
+- **Repository access:** only the repositories you'll use in this VM.
+- **Permissions:** Contents and Pull requests, both read and write.
+
+The setup asks for it (what you paste isn't shown), checks it with GitHub, and
+saves it to `~/.config/github/token`, readable only by you. From there:
+
+- `git` reads it through a credential helper each time it talks to GitHub.
+- SSH-style remotes (`git@github.com:...`) are sent over HTTPS, so they work
+  too.
+- `gh` gets it as `GH_TOKEN`, which each new shell sets from the file.
+
+When the token expires, make a new one and replace the file's contents (or
+delete the file and run the setup again). Each run checks the token and says if
+GitHub no longer accepts it.
 
 ## Memory limits
 
@@ -90,7 +121,7 @@ anything that is already running as you: with `sudo` and Docker, that is root.
 
 ## Afterwards
 
-1. Log out and log back in (or reboot), so your new group memberships and
-   `PATH` take effect.
+1. Log out and log back in (or reboot), so your new login shell, group
+   memberships and `PATH` take effect.
 2. Log in to Claude: run `claude`, then `/login`.
 3. Log in to Codex: run `codex login`.

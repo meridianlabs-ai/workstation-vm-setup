@@ -71,6 +71,22 @@ REPOS_FOLDER=""
 SWAP_GB=16
 SWAP_DISK_MARGIN_GB=10
 
+# 1 = make Zsh your login shell, with oh-my-zsh. Set by ask_questions.
+WITH_ZSH=0
+
+# Your git identity, for the commits you and your agents make. Set by
+# ask_questions; empty leaves git's as it is.
+GIT_NAME=""
+GIT_EMAIL=""
+
+# Where your GitHub token is kept, readable only by you. git and gh read it
+# from here each time, so replacing the file is all a new token takes.
+GITHUB_TOKEN_FILE="$HOME/.config/github/token"
+
+# Your shell's startup file, where add_shell_init writes. Set by
+# configure_shell, from your login shell.
+SHELL_RC="$HOME/.bashrc"
+
 # --- helpers ----------------------------------------------------------------
 
 # ACCENT/RESET: ANSI codes used to color banners and prompts (yellow, to signal
@@ -178,16 +194,81 @@ confirm() {
 }
 
 # ask_default <prompt> <varname> <default>: read a line from the terminal into
-# the named variable; ENTER (or no terminal at all) takes <default>.
+# the named variable; ENTER (or no terminal at all) takes <default>, which may
+# be empty.
 ask_default() {
   local prompt="$1" __var="$2" default="$3" reply=""
-  printf '%s%s [%s]: %s' "$ACCENT" "$prompt" "$default" "$RESET" >&2
+  if [ -n "$default" ]; then
+    printf '%s%s [%s]: %s' "$ACCENT" "$prompt" "$default" "$RESET" >&2
+  else
+    printf '%s%s: %s' "$ACCENT" "$prompt" "$RESET" >&2
+  fi
   if ! { read -r reply </dev/tty; } 2>/dev/null; then
     reply=""
     printf '\n' >&2
   fi
   [ -n "$reply" ] || reply="$default"
   printf -v "$__var" '%s' "$reply"
+}
+
+# ask_secret <prompt> <varname>: like ask_default with no default, but what is
+# typed isn't shown. ENTER (or no terminal at all) gives an empty answer.
+ask_secret() {
+  local prompt="$1" __var="$2" reply=""
+  printf '%s%s: %s' "$ACCENT" "$prompt" "$RESET" >&2
+  { read -rs reply </dev/tty; } 2>/dev/null || reply=""
+  printf '\n' >&2   # the ENTER wasn't echoed either
+  printf -v "$__var" '%s' "$reply"
+}
+
+# login_shell: echo your login shell's path, from the password database.
+login_shell() {
+  getent passwd "$(id -un)" | cut -d: -f7
+}
+
+# add_shell_init <tag> <line>...: append a marker-delimited block of lines to
+# your shell's startup file ($SHELL_RC). Idempotent by <tag>, which also says
+# what each block is for.
+add_shell_init() {
+  local tag="$1"; shift
+  if [ -f "$SHELL_RC" ] && grep -qF "workstation-vm-setup: $tag" "$SHELL_RC"; then
+    log "$tag already in $SHELL_RC; skipping."
+    return 0
+  fi
+  log "adding $tag to $SHELL_RC..."
+  {
+    printf '\n# >>> workstation-vm-setup: %s >>>\n' "$tag"
+    printf '%s\n' "$@"
+    printf '# <<< workstation-vm-setup: %s <<<\n' "$tag"
+  } >>"$SHELL_RC"
+}
+
+# github_login <token>: ask GitHub whose token this is, and echo that login.
+# Returns 2 if GitHub rejects the token, 3 if it couldn't be asked (offline, no
+# python3). python3, which every Ubuntu has, so this works before anything is
+# installed; the token goes in the environment, not on a command line, where
+# other processes could read it.
+github_login() {
+  have python3 || return 3
+  GITHUB_TOKEN_TO_CHECK="$1" python3 - <<'PY'
+import json, os, sys, urllib.error, urllib.request
+
+request = urllib.request.Request(
+    "https://api.github.com/user",
+    headers={
+        "Authorization": "Bearer " + os.environ["GITHUB_TOKEN_TO_CHECK"],
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "workstation-vm-setup",
+    },
+)
+try:
+    with urllib.request.urlopen(request, timeout=15) as response:
+        print(json.load(response)["login"])
+except urllib.error.HTTPError as error:
+    sys.exit(2 if error.code == 401 else 3)
+except Exception:
+    sys.exit(3)
+PY
 }
 
 # valid_folder <name>: true for a single plain folder name (letters, digits,
@@ -257,6 +338,59 @@ ask_questions() {
       ask_default "Folder under ~/ for your repos" REPOS_FOLDER Work
       valid_folder "$REPOS_FOLDER" && break
       log "a single folder name, please (letters, digits, dot, dash, underscore)."
+    done
+  fi
+
+  if [ "$(basename "$(login_shell)")" != zsh ]; then
+    asked=1
+    if confirm "Use Zsh with oh-my-zsh as your login shell? (Zsh is the Mac's default)"; then WITH_ZSH=1; fi
+  fi
+
+  # Your git identity, asked for only while git has none.
+  local cur_name="" cur_email=""
+  if have git; then
+    cur_name="$(git config --global user.name || true)"
+    cur_email="$(git config --global user.email || true)"
+  fi
+  if [ -z "$cur_name" ]; then
+    asked=1
+    ask_default "Your name, for git commits" GIT_NAME ""
+  fi
+  if [ -z "$cur_email" ]; then
+    asked=1
+    ask_default "Your email, for git commits" GIT_EMAIL ""
+  fi
+
+  # GitHub access is a fine-grained token, not an SSH key or a gh login: it
+  # reaches only the repos you pick, so that is all an agent here can reach.
+  if [ ! -s "$GITHUB_TOKEN_FILE" ]; then
+    asked=1
+    local token login status
+    printf '\nGitHub access here is a fine-grained personal access token. Make one at\n' >&2
+    printf '  %shttps://github.com/settings/personal-access-tokens/new%s\n' "$ACCENT" "$RESET" >&2
+    printf 'for only the repositories you will work on in this VM, with read and write\n' >&2
+    printf 'access to Contents and Pull requests. What you paste is not shown.\n' >&2
+    while :; do
+      ask_secret "Fine-grained GitHub token (ENTER to set it up later)" token
+      if [ -z "$token" ]; then
+        log "no token: GitHub access is left for later (run this again to add one)."
+        break
+      fi
+      status=0
+      login="$(github_login "$token")" || status=$?
+      if [ "$status" -eq 2 ]; then
+        log "GitHub rejected that token. Paste it again, or ENTER to set it up later."
+        continue
+      fi
+      mkdir -p "$(dirname "$GITHUB_TOKEN_FILE")"
+      chmod 700 "$(dirname "$GITHUB_TOKEN_FILE")"
+      ( umask 077 && printf '%s\n' "$token" >"$GITHUB_TOKEN_FILE" )
+      if [ "$status" -eq 0 ]; then
+        log "that token works: it is $login's. Saved to $GITHUB_TOKEN_FILE."
+      else
+        log "couldn't reach GitHub to check the token; saved to $GITHUB_TOKEN_FILE as it is."
+      fi
+      break
     done
   fi
 
@@ -537,6 +671,104 @@ TOML
   log "wrote $config (Codex may write in $repos)."
 }
 
+# configure_shell: Zsh as your login shell, with oh-my-zsh, if you asked for it
+# (ask_questions), and ~/.local/bin on PATH in whichever shell you use. Runs
+# before the tools are installed: oh-my-zsh's installer writes a fresh ~/.zshrc
+# (an existing one is kept as ~/.zshrc.pre-oh-my-zsh), and everything added to
+# the startup file after that stays.
+configure_shell() {
+  banner "Configure Shell"
+  if [ "$WITH_ZSH" = 1 ]; then
+    apt_get install -y zsh
+    local zsh_path
+    zsh_path="$(command -v zsh)"
+    if [ "$(login_shell)" != "$zsh_path" ]; then
+      log "making $zsh_path your login shell..."
+      sudo chsh -s "$zsh_path" "$(id -un)"
+    fi
+    if [ -d "$HOME/.oh-my-zsh" ]; then
+      log "oh-my-zsh already installed; skipping."
+    else
+      log "installing oh-my-zsh..."
+      # --unattended: don't change the login shell (done above), don't start a
+      # zsh at the end (it would take over this script), and don't ask.
+      sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended
+    fi
+  fi
+
+  case "$(basename "$(login_shell)")" in
+    zsh) SHELL_RC="$HOME/.zshrc" ;;
+    *) SHELL_RC="$HOME/.bashrc" ;;
+  esac
+  # uv, claude and codex live in ~/.local/bin. bash gets it from Ubuntu's
+  # ~/.profile at login; zsh reads no such file. Guarded, so PATH isn't
+  # lengthened by every nested shell.
+  # shellcheck disable=SC2016  # these lines are for the startup file, verbatim
+  add_shell_init "PATH for ~/.local/bin" \
+    'case ":$PATH:" in' \
+    '  *":$HOME/.local/bin:"*) ;;' \
+    '  *) export PATH="$HOME/.local/bin:$PATH" ;;' \
+    'esac'
+}
+
+# configure_git_identity: who authors the commits you and your agents make
+# here, from ask_questions. An identity git already has is never replaced.
+configure_git_identity() {
+  banner "Configure Git Identity"
+  if [ -n "$GIT_NAME" ]; then git config --global user.name "$GIT_NAME"; fi
+  if [ -n "$GIT_EMAIL" ]; then git config --global user.email "$GIT_EMAIL"; fi
+  local name email
+  name="$(git config --global user.name || true)"
+  email="$(git config --global user.email || true)"
+  if [ -n "$name" ] && [ -n "$email" ]; then
+    log "git identity: $name <$email>."
+  else
+    log "WARNING: git has no full identity yet; set user.name and user.email before you commit."
+  fi
+}
+
+# configure_github: git and gh reach GitHub over HTTPS with your token
+# (ask_questions saved it). There is no SSH key for GitHub on this machine.
+# - git asks a credential helper that reads the token from its file each time,
+#   so a new token needs only the file replaced.
+# - SSH-style GitHub remotes (git@github.com:...) go over HTTPS too.
+# - gh takes the token from GH_TOKEN, set by each new shell from the same file.
+#   It keeps no login of its own: a stored copy would go stale.
+# Each run asks GitHub about the token again, so an expired one is reported.
+configure_github() {
+  banner "Configure GitHub Access"
+  if [ ! -s "$GITHUB_TOKEN_FILE" ]; then
+    log "no GitHub token; skipping. Run this again to add one."
+    return 0
+  fi
+
+  local login status=0 helper
+  login="$(github_login "$(cat "$GITHUB_TOKEN_FILE")")" || status=$?
+  helper="$(git config --global credential.https://github.com.helper || true)"
+  if [ "$status" -eq 2 ]; then
+    log "WARNING: GitHub rejects the token in $GITHUB_TOKEN_FILE; it may have expired."
+    log "         Make a new one and put it in that file, or delete the file and run this again."
+    return 0
+  elif [ "$status" -ne 0 ]; then
+    log "couldn't reach GitHub to check the token."
+    # GitHub goes by the token, whatever the username: this is its usual stand-in.
+    login="x-access-token"
+  fi
+  if [ "$status" -eq 0 ] || [ -z "$helper" ]; then
+    git config --global credential.https://github.com.helper \
+      "!f() { echo username=$login; echo \"password=\$(cat ~/.config/github/token)\"; }; f"
+    log "git uses the token for GitHub over HTTPS (as $login)."
+  fi
+  git config --global url."https://github.com/".insteadOf "git@github.com:"
+
+  # shellcheck disable=SC2016  # these lines are for the startup file, verbatim
+  add_shell_init "GitHub token for gh" \
+    'if [ -r "$HOME/.config/github/token" ]; then' \
+    '  GH_TOKEN="$(cat "$HOME/.config/github/token")"' \
+    '  export GH_TOKEN' \
+    'fi'
+}
+
 # install_github_cli: gh from GitHub's own apt repository, which stays current;
 # apt then keeps it updated with everything else.
 install_github_cli() {
@@ -702,16 +934,21 @@ configure_groups() {
 }
 
 # final_notice: the last thing main() does: a boxed list of what's left for you
-# to do, starting with logging out and back in so the new group memberships and
-# PATH take effect.
+# to do, starting with logging out and back in so the new login shell, group
+# memberships and PATH take effect.
 final_notice() {
-  boxed_notice \
-    "Setup complete!" \
-    "" \
-    "1. Log out and log back in (or reboot) so that your" \
-    "   new group memberships and PATH take effect." \
-    "2. Log in to Claude: run 'claude', then /login." \
-    "3. Log in to Codex: run 'codex login'."
+  local lines=(
+    "Setup complete!"
+    ""
+    "- Log out and log back in (or reboot) so that your login"
+    "  shell, group memberships and PATH take effect."
+    "- Log in to Claude: run 'claude', then /login."
+    "- Log in to Codex: run 'codex login'."
+  )
+  if [ ! -s "$GITHUB_TOKEN_FILE" ]; then
+    lines+=("- GitHub: no token yet. Run this again to add one.")
+  fi
+  boxed_notice "${lines[@]}"
 }
 
 # --- main -------------------------------------------------------------------
@@ -726,6 +963,9 @@ main() {
   install_packages
   configure_memory
   configure_git_guardrails
+  configure_shell
+  configure_git_identity
+  configure_github
   install_github_cli
   install_aws_cli
   install_node
