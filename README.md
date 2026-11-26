@@ -153,10 +153,13 @@ Your own login or key passes through unchanged. Things to know:
 
 ## Orca
 
-Orca's server runs on the VM as a service of yours: it starts with the VM and
-keeps running while you're logged out. The Orca app on your Mac connects to it
-directly, over the private network the Mac shares with its VMs; the server
-accepts local addresses only.
+Orca's server runs on the VM as a service of yours. It starts when you log in
+to the VM's desktop and runs until you log out, so log in to the VM before you
+connect from the Mac. To have it up as soon as the VM boots, turn on automatic
+login in Ubuntu's Settings, under System, Users. (On a VM with no desktop it
+starts at boot and runs while you're logged out.) The Orca app on your Mac
+connects to it directly, over the private network the Mac shares with its VMs;
+the server accepts local addresses only.
 
 To connect the app, once, run this on the VM:
 
@@ -175,6 +178,13 @@ given release, name it: `ORCA_VERSION=1.4.278 ./setup.sh`.
 
 A copy of the VM (a duplicate in MokaRig) has the original's pairing identity,
 so don't run a copy alongside its original with both paired.
+
+Orca's command on Linux is `orca-ide`, because Ubuntu Desktop has another
+`orca`: GNOME's screen reader. Orca's skills and scripts call it `orca`, so the
+setup makes `orca` choose between the two: with a command word first
+(`orca pair`, `orca orchestration ...`) it is Orca's; with options only, or
+nothing (`orca`, `orca --replace`), it is the screen reader. For Orca's own
+options, use `orca-ide --help`.
 
 ## Memory limits
 

@@ -1209,8 +1209,7 @@ remove_sentinel_proxy() {
 }
 
 # install_orca: Orca (its headless server and CLI) from the .deb on its GitHub
-# releases, and the name its skills and scripts call it by: the Linux CLI is
-# orca-ide, they call orca.
+# releases, and the name its skills and scripts call it by (install_orca_command).
 install_orca() {
   banner "Install Orca"
   local have_version="" want="$ORCA_VERSION" tmp deb
@@ -1235,12 +1234,48 @@ install_orca() {
     rm -rf "$tmp"
     log "Orca $want installed."
   fi
-  sudo ln -sfn /usr/bin/orca-ide /usr/local/bin/orca
+  install_orca_command
 }
 
-# configure_orca_server: Orca's server as a service of yours that starts with
-# the VM and keeps running while you're logged out, so the Orca app on your Mac
-# can connect at any time.
+# install_orca_command: `orca`, the name Orca's skills and scripts call its CLI
+# by. On Linux the CLI itself is orca-ide, because Ubuntu Desktop already has an
+# orca: GNOME's screen reader (/usr/bin/orca). /usr/local/bin comes first on
+# PATH, so a plain link there takes the screen reader's name from the whole
+# system: turning the screen reader on would start Orca the IDE instead. So
+# `orca` here is a dispatcher. Orca's CLI is always given a command word first
+# (orca pair, orca orchestration ...); the screen reader only options, or
+# nothing (orca, orca --replace). Where there is no screen reader, everything
+# goes to Orca's CLI.
+install_orca_command() {
+  local tmp
+  tmp="$(mktemp)"
+  cat >"$tmp" <<'SH'
+#!/bin/sh
+# Written by workstation-vm-setup: "orca" is two programs on Ubuntu Desktop.
+# A command word first means Orca the IDE's CLI (orca-ide); options only, or
+# nothing, means GNOME's Orca screen reader, where it is installed.
+case "${1:-}" in
+  "" | -*) [ -x /usr/bin/orca ] && exec /usr/bin/orca "$@" ;;
+esac
+exec /usr/bin/orca-ide "$@"
+SH
+  # Remove what is there first: an earlier run left a link to orca-ide, and
+  # writing through a link would overwrite Orca's own launcher.
+  sudo rm -f /usr/local/bin/orca
+  sudo install -m 0755 "$tmp" /usr/local/bin/orca
+  rm -f "$tmp"
+}
+
+# configure_orca_server: Orca's server as a service of yours, for the Orca app
+# on your Mac to connect to.
+# - On a desktop VM it starts when you log in to the desktop, once the desktop
+#   is up, and runs until you log out. Not at boot: Orca runs a browser of its
+#   own, which asks for the desktop's portal service as it starts. Started at
+#   boot (with lingering, as on EC2), it asked before there was a desktop: the
+#   portal hung, and every app launched in the first two minutes after login
+#   waited on it. An earlier version of this script did that; this undoes it.
+# - On a VM with no desktop it starts at boot and runs while you're logged out
+#   (lingering), as on the EC2 workstations.
 # - The Mac connects to it directly, over the private network the Mac and its
 #   VMs share. (The EC2 workstations listen on loopback only, behind an SSH
 #   tunnel: there, the network between is not yours.) --bind 0.0.0.0 listens on
@@ -1255,22 +1290,39 @@ install_orca() {
 configure_orca_server() {
   banner "Configure Orca Server"
   local user unit=/etc/systemd/user/orca-serve.service tmp changed=0
+  local after="" wanted_by=default.target
   user="$(id -un)"
 
   apt_get install -y avahi-daemon
-  sudo loginctl enable-linger "$user"
+
+  if [ "$(systemctl get-default 2>/dev/null)" = graphical.target ]; then
+    after="After=graphical-session.target"
+    wanted_by=graphical-session.target
+    # The earlier version's unit, which started at boot: so it was this script
+    # that turned lingering on. Turn it off again (once: the unit is replaced
+    # below), or your services keep starting before the desktop does.
+    if sudo grep -qx 'WantedBy=default.target' "$unit" 2>/dev/null; then
+      sudo loginctl disable-linger "$user"
+      log "your services no longer start at boot, before the desktop."
+    fi
+  else
+    sudo loginctl enable-linger "$user"
+  fi
 
   tmp="$(mktemp)"
-  cat >"$tmp" <<UNIT
-[Unit]
-Description=Orca headless runtime
-[Service]
-ExecStart=/usr/bin/orca-ide serve --supervise --bind 0.0.0.0 --port $ORCA_PORT --refuse-public
-Restart=on-failure
-[Install]
-WantedBy=default.target
-UNIT
+  {
+    printf '%s\n' '[Unit]' 'Description=Orca headless runtime'
+    [ -z "$after" ] || printf '%s\n' "$after"
+    printf '%s\n' '[Service]' \
+      "ExecStart=/usr/bin/orca-ide serve --supervise --bind 0.0.0.0 --port $ORCA_PORT --refuse-public" \
+      'Restart=on-failure' '[Install]' "WantedBy=$wanted_by"
+  } >"$tmp"
   if ! sudo cmp -s "$tmp" "$unit"; then
+    # Take the old unit's place in the targets that started it, before the new
+    # one says where it belongs.
+    if sudo test -f "$unit"; then
+      sudo systemctl --global disable orca-serve.service >/dev/null 2>&1 || true
+    fi
     sudo install -m 0644 "$tmp" "$unit"
     changed=1
   fi
