@@ -1,29 +1,36 @@
 # workstation-vm-setup
 
-Sets up an Ubuntu virtual machine on your Mac for Meridian development: the
-local counterpart of Meridian's EC2 workstations, with the same tools and
-guardrails.
+Sets up an Ubuntu or Fedora virtual machine on your Mac for Meridian
+development: the local counterpart of Meridian's EC2 workstations, with the
+same tools and guardrails.
+
+Ubuntu is the tested path. Fedora support is new and has not had a full run
+yet: see [Fedora](#fedora).
 
 ## Make the VM
 
 1. Install [MokaRig](https://mokarig.com) (a Mac with Apple silicon).
-2. Download an Ubuntu Desktop **arm64** image (24.04 or later).
-3. In MokaRig, create a Linux virtual machine from that image and follow
-   Ubuntu's installer.
+2. Download an **arm64** image: Ubuntu Desktop or Server (24.04 or later), or
+   Fedora Workstation or Server (43 or later).
+3. In MokaRig, create a Linux virtual machine from that image and follow the
+   installer.
 
 ## Run the setup
 
-In a terminal on the VM, with `wget` (a fresh Ubuntu Desktop has it):
+In a terminal on the VM, with `wget` (a fresh Ubuntu Desktop has it, and no
+`curl`):
 
 ```sh
 bash -c "$(wget -qO- https://raw.githubusercontent.com/meridianlabs-ai/workstation-vm-setup/main/setup.sh)"
 ```
 
-Or with `curl`:
+Or with `curl` (which Fedora has):
 
 ```sh
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/meridianlabs-ai/workstation-vm-setup/main/setup.sh)"
 ```
+
+The same script runs on both: it finds out which distro it is on.
 
 Either downloads the script in full before running it, so a dropped connection
 can't leave you running half a script. From a checkout of this repo,
@@ -41,11 +48,13 @@ per line. To be asked something again, delete its line (or the file).
 
 ## What it does
 
-- Makes apt wait for the dpkg lock, and refreshes the package index.
-- Upgrades installed packages within the current Ubuntu release.
+- Refreshes the package index (on Ubuntu, after making apt wait for the dpkg
+  lock).
+- Upgrades installed packages within the current release.
 - Installs the workstation's packages: build tools, git and Git LFS, Docker
   (with buildx and compose), Python 3, `jq`, `tmux`, `htop` and the like.
-- Installs the GitHub CLI from GitHub's apt repository.
+- Installs the GitHub CLI: from GitHub's apt repository on Ubuntu, from
+  Fedora's own packages on Fedora.
 - Installs AWS CLI v2.
 - Installs Node.js 24 from NodeSource.
 - Installs [uv](https://github.com/astral-sh/uv), Claude Code and Codex into
@@ -70,6 +79,25 @@ Optional, each asked about at the start:
 - **SSH**, to log in from your Mac's terminal or VS Code (see [SSH](#ssh)).
 - **A sentinel proxy** that model API traffic goes through (see
   [Sentinel proxy](#sentinel-proxy)).
+
+## Fedora
+
+Fedora support is new and has not had a full run on a Fedora machine yet. If a
+step fails there, the script says which, and a report is welcome. It does the
+same things as on Ubuntu, with these differences:
+
+- **Packages** come from `dnf`, under Fedora's names; Node.js and Chrome from
+  the same vendors' rpm repositories.
+- **Docker** is Fedora's `moby-engine`, which the setup also starts (Ubuntu's
+  starts itself).
+- **Firewall:** Fedora's is on. The setup opens it for Orca's server, for
+  `<hostname>.local` (mDNS) and, if you ask for SSH, for SSH.
+- **Swap:** Fedora swaps to compressed memory, not disk, and its root is
+  btrfs. The setup adds a btrfs swap file to bring swap up to 16 GB.
+- **SELinux** takes AppArmor's place. Codex's sandbox needs no change for it.
+  The sentinel proxy's two mounted files are labelled so its containers can
+  read them.
+- **SSH:** the service is `sshd`, not `ssh`.
 
 ## GitHub access
 
@@ -206,14 +234,15 @@ options, use `orca-ide --help`.
 Running out of memory must not freeze the VM, so the biggest process dies and
 the rest carries on:
 
-- Swap is brought up to 16 GB in all (`/swapfile` adds to what Ubuntu's
-  installer made).
+- Swap is brought up to 16 GB in all (`/swapfile` adds to what the installer
+  set up).
 - Your processes are throttled past 85% of RAM and OOM-killed inside their own
   slice past 92%. Your desktop session is one of them.
 - earlyoom kills the largest process before the machine thrashes, and never the
   desktop itself or sshd.
-- Ubuntu Desktop's own killer, systemd-oomd, is turned off: it kills a whole
-  terminal or service at a time, with every agent in it. To turn it back on:
+- systemd-oomd, the killer that Ubuntu Desktop and Fedora ship, is turned off:
+  it kills a whole terminal or service at a time, with every agent in it. To
+  turn it back on:
   `sudo systemctl unmask --now systemd-oomd.service systemd-oomd.socket`.
 
 ## Guardrails

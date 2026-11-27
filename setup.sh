@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# setup.sh — Set up an Ubuntu virtual machine for Meridian development.
+# setup.sh — Set up an Ubuntu or Fedora virtual machine for Meridian development.
 #
 # The local counterpart of the build that sets up Meridian's EC2 workstations:
 # the same tools and guardrails, on a VM you make with MokaRig on your Mac. That
@@ -20,10 +20,14 @@ set -euo pipefail
 # installed" checks) need to find them.
 export PATH="$HOME/.local/bin:$PATH"
 
-# Packages installed with apt: the EC2 build's list, one per line for easy
-# diffs. Keep the two in step. bubblewrap is there for Codex's sandbox, earlyoom
-# for the memory limits.
-PACKAGES=(
+# The distro this is running on: "ubuntu" or "fedora". Set by preflight. Most
+# of this script is the same on both; where a step differs, it branches on this.
+DISTRO=""
+
+# Packages installed on Ubuntu, with apt: the EC2 build's list, one per line for
+# easy diffs. Keep the two in step. bubblewrap is there for Codex's sandbox,
+# earlyoom for the memory limits.
+PACKAGES_UBUNTU=(
   bubblewrap
   build-essential
   ca-certificates
@@ -45,13 +49,44 @@ PACKAGES=(
   zip
 )
 
+# The same on Fedora, with dnf, under Fedora's names: gcc, gcc-c++ and make for
+# build-essential; moby-engine and docker-cli for docker.io; python3 already
+# has venv.
+PACKAGES_FEDORA=(
+  bubblewrap
+  ca-certificates
+  curl
+  docker-buildx
+  docker-cli
+  docker-compose
+  earlyoom
+  gcc
+  gcc-c++
+  git
+  git-lfs
+  htop
+  jq
+  less
+  make
+  moby-engine
+  python3
+  python3-pyyaml
+  tmux
+  unzip
+  zip
+)
+
 # Node.js major version, installed system-wide from NodeSource as on the EC2
 # build (Ubuntu's own can lag current tooling). System-wide, not a per-shell
 # version manager, so services that never read a shell's init find it too.
 NODE_MAJOR=24
 
-# The oldest Ubuntu this is meant for: the release the EC2 build runs.
+# The oldest releases this is meant for: on Ubuntu, the one the EC2 build runs.
 MIN_UBUNTU="24.04"
+MIN_FEDORA="43"
+
+# Where the distro says what it is.
+OS_RELEASE_FILE=/etc/os-release
 
 # The Playwright MCP release registered with Claude, pinned as on the EC2
 # workstations.
@@ -218,15 +253,53 @@ have() {
   command -v "$1" >/dev/null 2>&1
 }
 
-# pkg_installed <pkg>: true if the dpkg package is currently installed.
+# pkg_installed <pkg>: true if the package is currently installed.
 pkg_installed() {
-  dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'ok installed'
+  case "$DISTRO" in
+    fedora) rpm -q "$1" >/dev/null 2>&1 ;;
+    *) dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'ok installed' ;;
+  esac
+}
+
+# pkg_version <pkg>: echo the installed package's version, without the distro's
+# release suffix; nothing if it isn't installed.
+pkg_version() {
+  case "$DISTRO" in
+    fedora) rpm -q --qf '%{VERSION}' "$1" 2>/dev/null || true ;;
+    *) dpkg-query -W -f='${Version}' "$1" 2>/dev/null || true ;;
+  esac
 }
 
 # apt_get <args>...: apt-get as root, never stopping to ask a debconf question.
 # The variable is passed through env because sudo drops the caller's environment.
+# Ubuntu only.
 apt_get() {
   sudo env DEBIAN_FRONTEND=noninteractive apt-get -q "$@"
+}
+
+# pkg_install <pkg or package file>...: install with the distro's package
+# manager. Both leave alone whatever is already installed.
+pkg_install() {
+  case "$DISTRO" in
+    fedora) sudo dnf install -y "$@" ;;
+    *) apt_get install -y "$@" ;;
+  esac
+}
+
+# firewall_allow <service or port/protocol>...: where firewalld is running
+# (Fedora turns it on; Ubuntu doesn't ship it), let these in, now and after a
+# reboot. Does nothing anywhere else. Adding what is already allowed is fine.
+firewall_allow() {
+  have firewall-cmd || return 0
+  sudo firewall-cmd --state >/dev/null 2>&1 || return 0
+  local item
+  for item in "$@"; do
+    case "$item" in
+      */*) sudo firewall-cmd -q --permanent --add-port="$item" ;;
+      *) sudo firewall-cmd -q --permanent --add-service="$item" ;;
+    esac
+  done
+  sudo firewall-cmd -q --reload
 }
 
 # confirm <prompt>: ask a yes/no question, defaulting to Yes so ENTER proceeds.
@@ -455,19 +528,24 @@ preflight() {
   have sudo || die "sudo is not installed."
 
   local id="" version=""
-  if [ -r /etc/os-release ]; then
+  if [ -r "$OS_RELEASE_FILE" ]; then
     # In a subshell, so os-release's variables don't leak into this script.
-    # shellcheck disable=SC1091
-    id="$(. /etc/os-release && printf '%s' "${ID:-}")"
-    # shellcheck disable=SC1091
-    version="$(. /etc/os-release && printf '%s' "${VERSION_ID:-}")"
+    # shellcheck disable=SC1090
+    id="$(. "$OS_RELEASE_FILE" && printf '%s' "${ID:-}")"
+    # shellcheck disable=SC1090
+    version="$(. "$OS_RELEASE_FILE" && printf '%s' "${VERSION_ID:-}")"
   fi
-  [ "$id" = ubuntu ] || die "this is written for Ubuntu (found '${id:-unknown}')."
-  if [ "$(printf '%s\n' "$MIN_UBUNTU" "$version" | sort -V | head -n1)" != "$MIN_UBUNTU" ]; then
-    die "Ubuntu $version is older than $MIN_UBUNTU, the oldest release this supports."
+  local name min
+  case "$id" in
+    ubuntu) DISTRO=ubuntu name=Ubuntu min="$MIN_UBUNTU" ;;
+    fedora) DISTRO=fedora name=Fedora min="$MIN_FEDORA" ;;
+    *) die "this is written for Ubuntu and Fedora (found '${id:-unknown}')." ;;
+  esac
+  if [ "$(printf '%s\n' "$min" "$version" | sort -V | head -n1)" != "$min" ]; then
+    die "$name $version is older than $min, the oldest release this supports."
   fi
 
-  log "Ubuntu $version on $(dpkg --print-architecture), as $(id -un)."
+  log "$name $version on $(uname -m), as $(id -un)."
   # Once an earlier run has set up passwordless sudo there is nothing to ask;
   # `sudo -v` would ask all the same.
   if ! sudo -n true 2>/dev/null; then
@@ -657,33 +735,51 @@ configure_sudo() {
   rm -f "$tmp"
 }
 
-# configure_apt: make apt wait for the dpkg lock rather than fail. Ubuntu's
-# unattended-upgrades and the desktop's updater take the lock on their own
-# schedule, and an install that loses the race would stop this script.
-configure_apt() {
+# refresh_packages: refresh the package index. On Ubuntu, first make apt wait
+# for the dpkg lock rather than fail: unattended-upgrades and the desktop's
+# updater take the lock on their own schedule, and an install that loses the
+# race would stop this script. dnf waits for its lock by itself.
+refresh_packages() {
   banner "Refresh Package Index"
+  if [ "$DISTRO" = fedora ]; then
+    log "refreshing the dnf package index..."
+    sudo dnf makecache --refresh
+    return 0
+  fi
   echo 'DPkg::Lock::Timeout "600";' \
     | sudo tee /etc/apt/apt.conf.d/90workstation-lock-timeout >/dev/null
   log "refreshing the apt package index..."
   apt_get update
 }
 
-# upgrade_packages: start from a fully patched system, as the EC2 build does;
-# Ubuntu's unattended-upgrades keeps it patched afterwards. Stays within the
-# current release.
+# upgrade_packages: start from a fully patched system, as the EC2 build does.
+# Stays within the current release. On Ubuntu, unattended-upgrades keeps it
+# patched afterwards; Fedora leaves updating to you.
 upgrade_packages() {
   banner "Upgrade Packages"
+  if [ "$DISTRO" = fedora ]; then
+    log "upgrading packages (dnf upgrade)..."
+    sudo dnf upgrade -y
+    return 0
+  fi
   log "upgrading packages (apt-get full-upgrade)..."
   # Keep any config file already on the machine over a package's new one.
   apt_get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
 }
 
-# install_packages: the apt packages in PACKAGES. apt leaves alone whatever is
-# already installed.
+# install_packages: the distro's package list. Both package managers leave
+# alone whatever is already installed.
 install_packages() {
   banner "Install Packages"
-  log "installing ${#PACKAGES[@]} packages..."
-  apt_get install -y --no-install-recommends "${PACKAGES[@]}"
+  if [ "$DISTRO" = fedora ]; then
+    log "installing ${#PACKAGES_FEDORA[@]} packages..."
+    sudo dnf install -y "${PACKAGES_FEDORA[@]}"
+    # Ubuntu's docker.io starts Docker as it installs; Fedora's doesn't.
+    sudo systemctl enable --now docker.service
+  else
+    log "installing ${#PACKAGES_UBUNTU[@]} packages..."
+    apt_get install -y --no-install-recommends "${PACKAGES_UBUNTU[@]}"
+  fi
   log "packages installed."
 }
 
@@ -714,8 +810,8 @@ configure_swap() {
       return 0
     fi
     fstype="$(findmnt -no FSTYPE /)"
-    if [ "$fstype" != ext4 ]; then
-      log "WARNING: / is $fstype, not ext4; not adding a swap file."
+    if [ "$fstype" != ext4 ] && [ "$fstype" != btrfs ]; then
+      log "WARNING: / is $fstype, not ext4 or btrfs; not adding a swap file."
       return 0
     fi
     avail_kb="$(df --output=avail -k / | tail -n1 | tr -d ' ')"
@@ -724,9 +820,20 @@ configure_swap() {
       return 0
     fi
     log "adding a $add_gb GB swap file (/swapfile), for $SWAP_GB GB in all..."
-    sudo fallocate -l "${add_gb}G" /swapfile
-    sudo chmod 600 /swapfile
-    sudo mkswap /swapfile >/dev/null
+    if [ "$fstype" = btrfs ]; then
+      # Fedora's root. A swap file there must be made btrfs's own way (no
+      # copy-on-write, no compression), or the kernel refuses it.
+      if ! sudo btrfs filesystem mkswapfile --size "${add_gb}g" /swapfile; then
+        log "WARNING: btrfs couldn't make a swap file; not adding one."
+        return 0
+      fi
+    else
+      sudo fallocate -l "${add_gb}G" /swapfile
+      sudo chmod 600 /swapfile
+      sudo mkswap /swapfile >/dev/null
+    fi
+    # Under SELinux (Fedora) the file needs its swap label to be used at boot.
+    if have restorecon; then sudo restorecon /swapfile || true; fi
   fi
   grep -q '^/swapfile ' /etc/fstab \
     || echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab >/dev/null
@@ -770,7 +877,10 @@ configure_memory() {
   echo 'EARLYOOM_ARGS="-r 3600 --avoid ^(sshd|gnome-shell|Xwayland)$"' \
     | sudo tee /etc/default/earlyoom >/dev/null
 
-  if pkg_installed systemd-oomd; then
+  # Ubuntu packages it on its own (Desktop has it, Server doesn't); on Fedora it
+  # comes with systemd, so look for the unit.
+  if [ -e /usr/lib/systemd/system/systemd-oomd.service ] \
+    || { [ "$DISTRO" != fedora ] && pkg_installed systemd-oomd; }; then
     if sudo systemctl mask --now systemd-oomd.service systemd-oomd.socket >/dev/null 2>&1; then
       log "systemd-oomd turned off: earlyoom is the one out-of-memory killer."
     else
@@ -856,6 +966,9 @@ configure_codex() {
   elif [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
     log "WARNING: bubblewrap can't make a sandbox, even under Ubuntu's AppArmor profile"
     log "         for it: Codex's sandboxed commands may fail."
+  elif [ ! -d /etc/apparmor.d ]; then
+    # Fedora: no AppArmor, and SELinux lets bubblewrap do this as it comes.
+    log "WARNING: bubblewrap can't make a sandbox here: Codex's sandboxed commands may fail."
   else
     sudo tee /etc/apparmor.d/bwrap >/dev/null <<'APPARMOR'
 abi <abi/4.0>,
@@ -906,12 +1019,17 @@ TOML
 configure_shell() {
   banner "Configure Shell"
   if [ "$WITH_ZSH" = 1 ]; then
-    apt_get install -y zsh
+    pkg_install zsh
     local zsh_path
     zsh_path="$(command -v zsh)"
     if [ "$(login_shell)" != "$zsh_path" ]; then
       log "making $zsh_path your login shell..."
-      sudo chsh -s "$zsh_path" "$(id -un)"
+      # chsh isn't installed on every Fedora; usermod does the same.
+      if have chsh; then
+        sudo chsh -s "$zsh_path" "$(id -un)"
+      else
+        sudo usermod -s "$zsh_path" "$(id -un)"
+      fi
     fi
     if [ -d "$HOME/.oh-my-zsh" ]; then
       log "oh-my-zsh already installed; skipping."
@@ -996,12 +1114,18 @@ configure_github() {
     'fi'
 }
 
-# install_github_cli: gh from GitHub's own apt repository, which stays current;
-# apt then keeps it updated with everything else.
+# install_github_cli: gh. On Ubuntu, from GitHub's own apt repository, which
+# stays current where Ubuntu's doesn't; apt then keeps it updated with
+# everything else. Fedora's own package is current.
 install_github_cli() {
   banner "Install GitHub CLI"
   if pkg_installed gh; then
     log "gh already installed ($(gh --version | head -n1)); skipping."
+    return 0
+  fi
+  if [ "$DISTRO" = fedora ]; then
+    pkg_install gh
+    log "gh installed."
     return 0
   fi
   local keyring=/etc/apt/keyrings/githubcli-archive-keyring.gpg
@@ -1034,7 +1158,8 @@ install_aws_cli() {
   log "aws installed."
 }
 
-# install_node: Node.js $NODE_MAJOR from NodeSource's apt repository.
+# install_node: Node.js $NODE_MAJOR from NodeSource's repository for the
+# distro's package manager, the same build on both.
 install_node() {
   banner "Install Node.js"
   if have node && [ "$(node --version | sed 's/^v//; s/\..*//')" = "$NODE_MAJOR" ]; then
@@ -1042,8 +1167,12 @@ install_node() {
     return 0
   fi
   log "adding NodeSource's repository for Node.js $NODE_MAJOR..."
-  curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | sudo -E bash -
-  apt_get install -y nodejs
+  if [ "$DISTRO" = fedora ]; then
+    curl -fsSL "https://rpm.nodesource.com/setup_${NODE_MAJOR}.x" | sudo -E bash -
+  else
+    curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | sudo -E bash -
+  fi
+  pkg_install nodejs
   log "Node.js $(node --version) installed."
 }
 
@@ -1118,6 +1247,19 @@ install_playwright() {
 
   if pkg_installed google-chrome-stable; then
     log "Google Chrome already installed; skipping."
+  elif [ "$DISTRO" = fedora ]; then
+    # Chrome's own install rewrites this file; dnf then keeps Chrome updated.
+    # \$basearch is for dnf to fill in.
+    sudo tee /etc/yum.repos.d/google-chrome.repo >/dev/null <<'REPO'
+[google-chrome]
+name=google-chrome
+baseurl=https://dl.google.com/linux/chrome/rpm/stable/$basearch
+enabled=1
+gpgcheck=1
+gpgkey=https://dl.google.com/linux/linux_signing_key.pub
+REPO
+    pkg_install google-chrome-stable
+    log "Google Chrome installed."
   else
     local key=/etc/apt/keyrings/google-chrome.asc
     sudo install -d -m 0755 /etc/apt/keyrings
@@ -1131,8 +1273,10 @@ install_playwright() {
     log "Google Chrome installed."
   fi
   # unattended-upgrades patches Ubuntu's origins only unless told to add Google's.
-  echo 'Unattended-Upgrade::Origins-Pattern { "origin=Google LLC"; };' \
-    | sudo tee /etc/apt/apt.conf.d/51workstation-google-chrome >/dev/null
+  if [ "$DISTRO" != fedora ]; then
+    echo 'Unattended-Upgrade::Origins-Pattern { "origin=Google LLC"; };' \
+      | sudo tee /etc/apt/apt.conf.d/51workstation-google-chrome >/dev/null
+  fi
 
   # User-scope MCP servers are kept in ~/.claude.json.
   if jq -e '.mcpServers.playwright' "$HOME/.claude.json" >/dev/null 2>&1; then
@@ -1156,7 +1300,10 @@ configure_ssh() {
   [ "$WITH_SSH" = 1 ] || return 0
   banner "Configure SSH"
   local keys="$HOME/.ssh/authorized_keys" conf=/etc/ssh/sshd_config.d/10-workstation.conf
-  apt_get install -y openssh-server
+  local unit=ssh
+  # The service is ssh on Ubuntu, sshd on Fedora.
+  if [ "$DISTRO" = fedora ]; then unit=sshd; fi
+  pkg_install openssh-server
 
   if [ -n "$SSH_PUBLIC_KEY" ]; then
     mkdir -p "$HOME/.ssh"
@@ -1184,13 +1331,14 @@ configure_ssh() {
     log "WARNING: sshd rejected the keys-only settings; they are removed again."
   fi
 
-  # Ubuntu runs sshd from a socket or as a service, by release: start whichever
-  # the package set up if neither is running, and have a running one re-read
-  # its settings.
-  if ! systemctl is-active --quiet ssh.socket && ! systemctl is-active --quiet ssh.service; then
-    sudo systemctl enable --now ssh.service
+  # Ubuntu runs sshd from a socket or as a service, by release, and Fedora
+  # installs it switched off: start it if neither is running, and have a
+  # running one re-read its settings.
+  if ! systemctl is-active --quiet "$unit.socket" && ! systemctl is-active --quiet "$unit.service"; then
+    sudo systemctl enable --now "$unit.service"
   fi
-  sudo systemctl try-reload-or-restart ssh.service || true
+  sudo systemctl try-reload-or-restart "$unit.service" || true
+  firewall_allow ssh
 
   if sudo test -f "$conf"; then
     log "SSH is on, with keys only: ssh $(id -un)@$(hostname).local"
@@ -1260,7 +1408,15 @@ configure_sentinel_proxy() {
       || die "inspect_sentinel isn't at $SENTINEL_PROXY_COMMIT after fetching it."
   fi
 
-  sudo tee "$SENTINEL_PROXY_DIR/compose.override.yaml" >/dev/null <<'YAML'
+  # Under SELinux (Fedora), a container may read a file mounted from the host
+  # only if the mount is labelled for containers: the :z on the project's two
+  # mounts, which are otherwise as the project has them.
+  local selinux_envoy="" selinux_sidecar=""
+  if have getenforce && [ "$(getenforce)" = Enforcing ]; then
+    selinux_envoy=$'\n    volumes:\n      - ./envoy.yaml:/config/envoy.yaml:ro,z'
+    selinux_sidecar=$'\n    volumes:\n      - ./sentinel.yaml:/sentinel/sentinel.yaml:ro,z'
+  fi
+  sudo tee "$SENTINEL_PROXY_DIR/compose.override.yaml" >/dev/null <<YAML
 # Written by workstation-vm-setup: its changes to the project's compose.yaml,
 # which is used as it is. Compose merges this file over it.
 x-service: &service
@@ -1271,8 +1427,10 @@ x-service: &service
       max-size: 10m
       max-file: "5"
 services:
-  envoy: *service
-  sidecar: *service
+  envoy:
+    <<: *service$selinux_envoy
+  sidecar:
+    <<: *service$selinux_sidecar
 YAML
 
   log "building and starting the proxy (the first time takes a few minutes)..."
@@ -1305,13 +1463,13 @@ remove_sentinel_proxy() {
   log "the sentinel proxy is removed; model API traffic goes straight to the providers."
 }
 
-# install_orca: Orca (its headless server and CLI) from the .deb on its GitHub
-# releases, and the name its skills and scripts call it by (install_orca_command).
+# install_orca: Orca (its headless server and CLI) from the package on its
+# GitHub releases, and the name its skills and scripts call it by (install_orca_command).
 install_orca() {
   banner "Install Orca"
-  local have_version="" want="$ORCA_VERSION" tmp deb
+  local have_version="" want="$ORCA_VERSION" tmp file
   if pkg_installed orca-ide; then
-    have_version="$(dpkg-query -W -f='${Version}' orca-ide)"
+    have_version="$(pkg_version orca-ide)"
   fi
   if [ -n "$have_version" ] && { [ -z "$want" ] || [ "$want" = "$have_version" ]; }; then
     log "Orca $have_version already installed; skipping."
@@ -1322,12 +1480,18 @@ install_orca() {
       want="${want#v}"
       [ -n "$want" ] || die "couldn't find Orca's latest release on GitHub; name one: ORCA_VERSION=x.y.z"
     fi
-    deb="orca-ide_${want}_$(dpkg --print-architecture).deb"
+    # The release has a .deb and an .rpm for each architecture, named each
+    # format's own way: orca-ide_1.2.3_arm64.deb, orca-ide-1.2.3.aarch64.rpm.
+    if [ "$DISTRO" = fedora ]; then
+      file="orca-ide-${want}.$(uname -m).rpm"
+    else
+      file="orca-ide_${want}_$(dpkg --print-architecture).deb"
+    fi
     tmp="$(mktemp -d)"
     chmod 755 "$tmp"   # apt's own download user reads the file
     log "downloading Orca $want..."
-    curl -fsSL -o "$tmp/$deb" "https://github.com/stablyai/orca/releases/download/v${want}/$deb"
-    apt_get install -y "$tmp/$deb"
+    curl -fsSL -o "$tmp/$file" "https://github.com/stablyai/orca/releases/download/v${want}/$file"
+    pkg_install "$tmp/$file"
     rm -rf "$tmp"
     log "Orca $want installed."
   fi
@@ -1390,7 +1554,15 @@ configure_orca_server() {
   local after="" wanted_by=default.target
   user="$(id -un)"
 
-  apt_get install -y avahi-daemon
+  # avahi answers for <hostname>.local. Fedora names the package differently,
+  # doesn't always start it, and has a firewall to open for it and for Orca.
+  if [ "$DISTRO" = fedora ]; then
+    pkg_install avahi nss-mdns
+    sudo systemctl enable --now avahi-daemon.service
+  else
+    pkg_install avahi-daemon
+  fi
+  firewall_allow "$ORCA_PORT/tcp" mdns
 
   if [ "$(systemctl get-default 2>/dev/null)" = graphical.target ]; then
     after="After=graphical-session.target"
@@ -1557,7 +1729,7 @@ main() {
   preflight
   ask_questions
   configure_sudo
-  configure_apt
+  refresh_packages
   upgrade_packages
   install_packages
   configure_memory
